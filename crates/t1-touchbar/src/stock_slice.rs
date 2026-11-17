@@ -206,6 +206,43 @@ pub struct StockLevels {
     pub mic_muted: Option<bool>,
     pub output: Option<AudioOutput>,
     pub effects: Option<bool>,
+    /// Application recording from the microphone (a call), if any.
+    pub call: Option<CallApp>,
+    /// Call duration shown on the call page.
+    pub call_seconds: u32,
+    /// The virtual camera is feeding the real camera to an application.
+    pub camera_live: bool,
+    /// The camera is cut on purpose (black frames, real camera off).
+    pub camera_blocked: bool,
+}
+
+/// Application recognised from the stream recording the microphone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallApp {
+    Meet,
+    Talk,
+    WhatsApp,
+    Teams,
+    Zoom,
+    Firefox,
+    Chromium,
+    Other,
+}
+
+impl CallApp {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Meet => "Meet",
+            Self::Talk => "Talk",
+            Self::WhatsApp => "WhatsApp",
+            Self::Teams => "Teams",
+            Self::Zoom => "Zoom",
+            Self::Firefox => "Firefox",
+            Self::Chromium => "Chromium",
+            Self::Other => "Appel",
+        }
+    }
 }
 
 /// Kind of the default sink, for the output key of the volume page.
@@ -227,6 +264,8 @@ pub enum Page {
     Lights,
     System,
     Apps,
+    /// Shown while an application records from the microphone.
+    Call,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -258,6 +297,8 @@ pub enum StockAction {
     ToggleNightLight,
     /// Keyboard backlight off, or back to its previous level.
     ToggleKeyboardLight,
+    /// Camera cut on purpose (black frames, real camera off), or back.
+    ToggleCamera,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -319,6 +360,9 @@ enum Item {
     Memory,
     BatteryInfo,
     Gpu,
+    CallInfo,
+    CallMic,
+    CallCamera,
 }
 
 /// Native position of an element; consecutive elements sharing `group` are
@@ -380,6 +424,16 @@ const SYSTEM_PAGE: [Slot; 6] = [
     slot(Item::Gpu, 1_980, 190, 5),
 ];
 
+/// Application and duration, microphone and camera, then speaker mute and volume.
+const CALL_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::CallInfo, 278, 640, 1),
+    slot(Item::CallMic, 934, 300, 2),
+    slot(Item::CallCamera, 1_242, 300, 2),
+    slot(Item::Mute, 1_558, 140, 3),
+    slot(Item::VolumePill, 1_706, 464, 3),
+];
+
 /// Width kept for the icon at the left of sliders, the meter and labelled keys.
 const ICON_ZONE: u32 = 64;
 /// Width kept for the value at the right of sliders and meters.
@@ -404,6 +458,8 @@ pub struct StockBar {
     capabilities: StockCapabilities,
     app_count: u8,
     page: Page,
+    /// A call is in progress: the main-page meter becomes a way back to the call page.
+    call_active: bool,
 }
 
 impl StockBar {
@@ -424,6 +480,7 @@ impl StockBar {
                 capabilities,
                 app_count: 0,
                 page: Page::Main,
+                call_active: false,
             })
         }
     }
@@ -451,6 +508,15 @@ impl StockBar {
             page => page,
         };
         Self { page, ..self }
+    }
+
+    /// Same bar knowing whether a call is in progress.
+    #[must_use]
+    pub const fn with_call(self, active: bool) -> Self {
+        Self {
+            call_active: active,
+            ..self
+        }
     }
 
     #[must_use]
@@ -619,6 +685,7 @@ impl StockBar {
             Item::MediaPrevious => StockAction::MediaPrevious,
             Item::MediaPlayPause => StockAction::MediaPlayPause,
             Item::MediaNext => StockAction::MediaNext,
+            Item::SystemMeter if self.call_active => StockAction::OpenPage(Page::Call),
             Item::SystemMeter => StockAction::OpenPage(Page::System),
             Item::Mute => StockAction::ToggleMute,
             Item::VolumePill => StockAction::OpenPage(Page::Volume),
@@ -635,7 +702,14 @@ impl StockBar {
                 StockAction::SetKeyboardBacklight(self.slider_value(item.bounds, x))
             }
             Item::KeyboardToggle => StockAction::ToggleKeyboardLight,
-            Item::CpuGraph | Item::Thermal | Item::Memory | Item::BatteryInfo | Item::Gpu => {
+            Item::CallMic => StockAction::ToggleMic,
+            Item::CallCamera => StockAction::ToggleCamera,
+            Item::CpuGraph
+            | Item::Thermal
+            | Item::Memory
+            | Item::BatteryInfo
+            | Item::Gpu
+            | Item::CallInfo => {
                 return None;
             }
         })
@@ -815,6 +889,14 @@ impl StockBar {
                 stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
             }
             Item::MediaNext => stock_art::draw_symbol(frame, bounds, Symbol::Next, LABEL)?,
+            Item::SystemMeter if levels.call.is_some() => {
+                // during a call the meter shows the call and leads back to its page
+                let app = levels.call.map_or("Appel", CallApp::label);
+                let (minutes, seconds) = (levels.call_seconds / 60, levels.call_seconds % 60);
+                let text = format!("{app} · {minutes}:{seconds:02}");
+                let color = if levels.mic_muted == Some(true) { MUTED_LABEL } else { PROGRESS_FILL };
+                self.draw_icon_and_label(frame, bounds, Symbol::Call, &text, color)?;
+            }
             Item::SystemMeter => {
                 stock_art::draw_symbol(frame, icon_zone, Symbol::Cpu, LABEL)?;
                 let text_width = self.scaled_x(METER_TEXT_ZONE);
@@ -956,6 +1038,29 @@ impl StockBar {
                     },
                 );
                 self.draw_icon_and_label(frame, bounds, Symbol::Battery, &text, color)?;
+            }
+            Item::CallInfo => {
+                let app = levels.call.map_or("Appel", CallApp::label);
+                let (minutes, seconds) = (levels.call_seconds / 60, levels.call_seconds % 60);
+                let text = format!("{app} · {minutes}:{seconds:02}");
+                self.draw_icon_and_label(frame, bounds, Symbol::Call, &text, PROGRESS_FILL)?;
+            }
+            Item::CallMic => {
+                let (symbol, text, color) = match levels.mic_muted {
+                    Some(true) => (Symbol::MicOff, "Micro coupé", MUTED_LABEL),
+                    _ => (Symbol::Mic, "Micro", LABEL),
+                };
+                self.draw_icon_and_label(frame, bounds, symbol, text, color)?;
+            }
+            Item::CallCamera => {
+                let (symbol, text, color) = if levels.camera_blocked {
+                    (Symbol::CameraOff, "Caméra coupée", MUTED_LABEL)
+                } else if levels.camera_live {
+                    (Symbol::Camera, "Caméra", PROGRESS_FILL)
+                } else {
+                    (Symbol::Camera, "Caméra", DIM_LABEL)
+                };
+                self.draw_icon_and_label(frame, bounds, symbol, text, color)?;
             }
             Item::Gpu => {
                 let level = system.gpu_level.as_deref().unwrap_or("–");
@@ -1336,6 +1441,7 @@ impl StockBar {
             Page::Volume => &VOLUME_PAGE,
             Page::Lights => &LIGHTS_PAGE,
             Page::System => &SYSTEM_PAGE,
+            Page::Call => &CALL_PAGE,
         };
         slots
             .iter()
@@ -1369,7 +1475,8 @@ impl StockBar {
             | Item::VolumeSlider
             | Item::Output
             | Item::Mic
-            | Item::Effects => self.capabilities.contains(StockCapabilities::AUDIO),
+            | Item::Effects
+            | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
             Item::Apps => self.app_count > 0,
             Item::Close
             | Item::SystemMeter
@@ -1377,7 +1484,9 @@ impl StockBar {
             | Item::Thermal
             | Item::Memory
             | Item::BatteryInfo
-            | Item::Gpu => true,
+            | Item::Gpu
+            | Item::CallInfo
+            | Item::CallCamera => true,
         }
     }
 
@@ -1580,7 +1689,7 @@ mod tests {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
-        for page in [Page::Main, Page::Volume, Page::Lights, Page::System] {
+        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
             let mut right = bar.escape_right();
@@ -1688,6 +1797,9 @@ mod tests {
             mic_muted: Some(false),
             output: Some(AudioOutput::Speakers),
             effects: Some(true),
+            call: Some(CallApp::Meet),
+            call_seconds: 754,
+            camera_live: true,
             ..StockLevels::default()
         };
         let mut system = SystemInfo::default();
@@ -1711,6 +1823,7 @@ mod tests {
             ("volume", Page::Volume),
             ("lights", Page::Lights),
             ("system", Page::System),
+            ("call", Page::Call),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
@@ -1724,6 +1837,37 @@ mod tests {
             }
             std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
         }
+    }
+
+    #[test]
+    fn call_page_keys_toggle_microphone_and_camera() {
+        let call = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
+            .unwrap()
+            .with_page(Page::Call);
+        let items = call.page_items();
+        let action = |kind: Item| {
+            let bounds = items.iter().find(|item| item.item == kind).unwrap().bounds;
+            call.action_at(at(bounds.x + bounds.width / 2), false)
+        };
+        assert_eq!(action(Item::Close), Some(StockAction::ClosePage));
+        assert_eq!(action(Item::CallInfo), None);
+        assert_eq!(action(Item::CallMic), Some(StockAction::ToggleMic));
+        assert_eq!(action(Item::CallCamera), Some(StockAction::ToggleCamera));
+        assert_eq!(action(Item::Mute), Some(StockAction::ToggleMute));
+        assert_eq!(action(Item::VolumePill), Some(StockAction::OpenPage(Page::Volume)));
+        // back on the main page, the meter leads to the call page while a call lasts
+        let main = |active: bool| {
+            let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_call(active);
+            let meter = bar
+                .page_items()
+                .into_iter()
+                .find(|item| item.item == Item::SystemMeter)
+                .unwrap()
+                .bounds;
+            bar.action_at(at(meter.x + meter.width / 2), false)
+        };
+        assert_eq!(main(true), Some(StockAction::OpenPage(Page::Call)));
+        assert_eq!(main(false), Some(StockAction::OpenPage(Page::System)));
     }
 
     #[test]

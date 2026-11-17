@@ -36,6 +36,10 @@ pub(crate) enum Symbol {
     Effects,
     Cpu,
     Battery,
+    Call,
+    HangUp,
+    Camera,
+    CameraOff,
 }
 
 /// Horizontal placement of a text run inside its bounds.
@@ -313,6 +317,10 @@ pub(crate) fn draw_symbol(
         Symbol::Effects => stock_icons::EFFECTS,
         Symbol::Cpu => stock_icons::CPU,
         Symbol::Battery => stock_icons::BATTERY,
+        Symbol::Call => stock_icons::CALL,
+        Symbol::HangUp => stock_icons::HANG_UP,
+        Symbol::Camera => stock_icons::CAMERA,
+        Symbol::CameraOff => stock_icons::CAMERA_OFF,
     };
     draw_label(frame, bounds, mask, color)
 }

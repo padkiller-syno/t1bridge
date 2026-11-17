@@ -84,6 +84,11 @@ pub struct DesktopState {
     pub output_kind: Option<OutputKind>,
     /// EasyEffects processing active (`fx=0|1`).
     pub effects: Option<bool>,
+    /// Application recording from the microphone (native status only).
+    pub call: Option<crate::stock_slice::CallApp>,
+    /// Virtual camera feeding the real camera; camera cut on purpose.
+    pub camera_live: bool,
+    pub camera_blocked: bool,
 }
 
 /// Where the default sink plays.
@@ -116,6 +121,8 @@ pub enum DesktopAction {
     ToggleEffects,
     ToggleAutoBrightness,
     ToggleNightLight,
+    /// Camera cut on purpose (black frames, real camera off), or back.
+    ToggleCamera,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -448,6 +455,9 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::ToggleNightLight) => {
             arguments.push(OsString::from("toggle-night-light"));
         }
+        ProviderOperation::Desktop(DesktopAction::ToggleCamera) => {
+            arguments.push(OsString::from("toggle-camera"));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -733,6 +743,9 @@ mod tests {
                 mic_muted: Some(true),
                 output_kind: Some(OutputKind::Headphones),
                 effects: Some(false),
+                call: None,
+                camera_live: false,
+                camera_blocked: false,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,

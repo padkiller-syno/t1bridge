@@ -380,6 +380,11 @@ struct RendererSession {
     sampler: Option<SystemSampler>,
     system_sampled_at: Option<Duration>,
     keyboard_restore: u8,
+    /// Start of the current call (an application recording from the microphone).
+    call_started_at: Option<Duration>,
+    /// Call page closed by the user: not reopened until the call ends.
+    call_dismissed: bool,
+    call_shown_seconds: u32,
     touch_context: Option<TouchIdContext>,
     touch_misses: u8,
     touch_attempt_start: Duration,
@@ -445,6 +450,9 @@ impl RendererSession {
             sampler: None,
             system_sampled_at: None,
             keyboard_restore: DEFAULT_KEYBOARD_LEVEL,
+            call_started_at: None,
+            call_dismissed: false,
+            call_shown_seconds: 0,
             touch_context: None,
             touch_misses: 0,
             touch_attempt_start: Duration::ZERO,
@@ -772,11 +780,23 @@ impl RendererSession {
                 Ok(())
             }
             StockAction::OpenPage(page) => {
+                if page == Page::Call {
+                    self.call_dismissed = false;
+                }
                 self.set_page(page);
                 Ok(())
             }
             StockAction::ClosePage => {
+                if self.stock.page() == Page::Call {
+                    self.call_dismissed = true;
+                }
                 self.set_page(Page::Main);
+                Ok(())
+            }
+            StockAction::ToggleCamera => {
+                self.levels.camera_blocked = !self.levels.camera_blocked;
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleCamera);
                 Ok(())
             }
             StockAction::SetVolume(value) => {
@@ -891,6 +911,7 @@ impl RendererSession {
             return Ok(());
         }
         let touch_view = (self.overlay_opacity > 0).then(|| self.touch_view()).flatten();
+        let call_seconds = self.call_seconds(self.now);
         let mut frame = Xrgb8888Frame::new(
             self.dimensions.width(),
             self.dimensions.height(),
@@ -907,6 +928,7 @@ impl RendererSession {
                     display_brightness: self.shown_levels.display_brightness,
                     keyboard_backlight: self.shown_levels.keyboard_backlight,
                     volume: self.shown_levels.volume,
+                    call_seconds,
                     ..self.levels
                 },
                 self.input.pressed(),
@@ -1000,6 +1022,7 @@ impl RendererSession {
         self.advance_touch_timer();
         self.advance_gauges(now);
         self.advance_page(now);
+        self.advance_call(now);
         self.advance_system(now);
         if !self.display_off
             && !self.input.wait_for_touch_release
@@ -1226,6 +1249,60 @@ impl RendererSession {
         }
     }
 
+    /// Follows the call reported by the desktop state: opens the call page when it
+    /// starts (unless dismissed), back to the main page when it ends, and redraws
+    /// the duration once a second. Page changes wait for the finger to lift.
+    fn advance_call(&mut self, now: Duration) {
+        let page = self.stock.page();
+        if self.input.is_idle() {
+            if self.levels.call.is_some() {
+                let replaceable = matches!(page, Page::Main | Page::Volume | Page::Lights | Page::System)
+                    && !(page != Page::Main && now.saturating_sub(self.page_touched_at) < PAGE_TIMEOUT);
+                if !self.call_dismissed && replaceable {
+                    self.set_page(Page::Call);
+                }
+            } else if page == Page::Call {
+                self.set_page(Page::Main);
+            }
+        }
+        if matches!(self.stock.page(), Page::Call | Page::Main) && self.levels.call.is_some() {
+            let seconds = self.call_seconds(now);
+            if seconds != self.call_shown_seconds {
+                self.call_shown_seconds = seconds;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn call_seconds(&self, now: Duration) -> u32 {
+        self.call_started_at
+            .map_or(0, |start| u32::try_from(now.saturating_sub(start).as_secs()).unwrap_or(u32::MAX))
+    }
+
+    /// Records the start and end of a call from a desktop state.
+    fn note_call(&mut self, call: Option<crate::stock_slice::CallApp>) {
+        match (self.levels.call, call) {
+            (None, Some(_)) => {
+                self.call_started_at = Some(self.now);
+                self.call_dismissed = false;
+            }
+            (Some(_), None) => {
+                self.call_started_at = None;
+                self.call_dismissed = false;
+            }
+            _ => {}
+        }
+        if self.levels.call != call {
+            self.levels.call = call;
+            self.dirty = true;
+        }
+        let stock = self.stock.with_call(call.is_some());
+        if stock != self.stock && self.input.is_idle() {
+            self.stock = stock;
+            self.input.set_stock(stock);
+        }
+    }
+
     /// System readings, only while the meter or the system page is on screen.
     fn advance_system(&mut self, now: Duration) {
         let interval = match self.stock.page() {
@@ -1270,6 +1347,7 @@ impl RendererSession {
 
     fn set_desktop_state(&mut self, state: DesktopState) -> Result<(), BuiltinRendererError> {
         self.sync_app_icons();
+        self.note_call(state.call);
         // Display power follows the desktop immediately, even under an active
         // touch: a dark panel must not keep showing controls.
         if self.display_off != state.display_off {
@@ -1317,7 +1395,8 @@ impl RendererSession {
             u8::try_from(self.apps.len()).unwrap_or(u8::MAX),
             self.stock.apps_open(),
         )
-        .with_page(self.stock.page());
+        .with_page(self.stock.page())
+        .with_call(self.levels.call.is_some());
         self.stock = stock;
         self.input.set_stock(stock);
         self.adopt_levels(state);
@@ -1358,6 +1437,10 @@ impl RendererSession {
                 OutputKind::Usb => AudioOutput::Usb,
             }),
             effects: state.effects,
+            call: self.levels.call,
+            call_seconds: 0,
+            camera_live: state.camera_live,
+            camera_blocked: state.camera_blocked,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -1906,7 +1989,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleEffects
         | StockAction::ToggleAutoBrightness
         | StockAction::ToggleNightLight
-        | StockAction::ToggleKeyboardLight => return None,
+        | StockAction::ToggleKeyboardLight
+        | StockAction::ToggleCamera => return None,
     })
 }
 

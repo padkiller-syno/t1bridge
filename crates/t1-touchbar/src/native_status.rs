@@ -8,7 +8,9 @@
 //!   power (Mutter), MPRIS player, Night Light;
 //! - display and keyboard backlight levels: read from sysfs;
 //! - GNOME settings (automatic brightness, EasyEffects bypass): read with `gsettings`
-//!   only when the dconf database file changes.
+//!   only when the dconf database file changes;
+//! - calls: an application recording from the microphone (its stream), and the
+//!   virtual camera state written by `facetime-auto` in `$XDG_RUNTIME_DIR`.
 //!
 //! Any missing piece makes [`NativeStatus::status`] return `None`, and the caller
 //! falls back to the provider script. Actions stay in the script: they only run on
@@ -31,6 +33,7 @@ use zbus::names::InterfaceName;
 use zbus::zvariant::OwnedValue;
 
 use crate::desktop_provider::{DesktopCapabilities, DesktopState, OutputKind};
+use crate::stock_slice::CallApp;
 
 const DBUS_TIMEOUT: Duration = Duration::from_millis(300);
 const PLAYER_LIST_TTL: Duration = Duration::from_secs(5);
@@ -49,6 +52,8 @@ struct AudioState {
     kind: OutputKind,
     /// EasyEffects is running (its virtual sink exists).
     effects_present: bool,
+    /// Application recording from the microphone.
+    call: Option<CallApp>,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +71,7 @@ pub struct NativeStatus {
     player_checked: Option<Instant>,
     settings: SettingsCache,
     dconf: PathBuf,
+    runtime: Option<PathBuf>,
 }
 
 impl NativeStatus {
@@ -95,6 +101,7 @@ impl NativeStatus {
             player_checked: None,
             settings: SettingsCache::default(),
             dconf: config.join("dconf/user"),
+            runtime: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         })
     }
 
@@ -121,6 +128,12 @@ impl NativeStatus {
                 .effects_present
                 .then_some(self.settings.effects_bypassed.map(|bypassed| !bypassed))
                 .flatten(),
+            call: audio.call,
+            camera_live: self.camera_live(),
+            camera_blocked: self
+                .runtime
+                .as_ref()
+                .is_some_and(|dir| dir.join("facetime-auto.off").exists()),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -142,6 +155,14 @@ impl NativeStatus {
         proxy
             .get(InterfaceName::try_from(interface).ok()?, name)
             .ok()
+    }
+
+    /// `facetime-auto` writes `camera` while it feeds the real camera.
+    fn camera_live(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("facetime-auto.state")).ok())
+            .is_some_and(|state| state.trim() == "camera")
     }
 
     /// Mutter reports the desktop display powered down (`PowerSaveMode` ≠ 0).
@@ -333,7 +354,10 @@ fn follow_audio(shared: &Mutex<Option<AudioState>>) -> AudioResult<()> {
     let mut events = PulseConnection::open("t1-touchbar events")?;
     let mut queries = PulseConnection::open("t1-touchbar")?;
     events.send(&Command::Subscribe(
-        SubscriptionMask::SINK | SubscriptionMask::SOURCE | SubscriptionMask::SERVER,
+        SubscriptionMask::SINK
+            | SubscriptionMask::SOURCE
+            | SubscriptionMask::SOURCE_OUTPUT
+            | SubscriptionMask::SERVER,
     ))?;
     protocol::read_ack_message(&mut events.socket)?;
     loop {
@@ -385,6 +409,10 @@ fn read_audio(connection: &mut PulseConnection) -> AudioResult<AudioState> {
             name: Some(CString::new("easyeffects_sink")?),
         }))
         .is_ok();
+    let call = connection
+        .query::<protocol::SourceOutputInfoList>(&Command::GetSourceOutputInfoList)
+        .ok()
+        .and_then(|outputs| outputs.iter().find_map(call_app));
     Ok(AudioState {
         volume: u8::try_from((u64::from(volume) * 100 + 0x8000) / 0x1_0000)
             .unwrap_or(100)
@@ -393,7 +421,60 @@ fn read_audio(connection: &mut PulseConnection) -> AudioResult<AudioState> {
         mic_muted,
         kind: output_kind(&sink),
         effects_present,
+        call,
     })
+}
+
+fn prop_text(props: &protocol::Props, prop: Prop) -> String {
+    props
+        .get(prop)
+        .map(|bytes| String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned())
+        .unwrap_or_default()
+}
+
+/// Recording streams that are not calls: level meters, speech, sound effects.
+const NOT_CALLS: [&str; 6] = [
+    "easyeffects",
+    "gnome-control-center",
+    "gnome settings",
+    "pavucontrol",
+    "speech-dispatcher",
+    "t1-touchbar",
+];
+
+/// Application behind a recording stream, `None` for streams that are not calls.
+fn call_app(output: &protocol::SourceOutputInfo) -> Option<CallApp> {
+    let name = prop_text(&output.props, Prop::ApplicationName).to_lowercase();
+    let id = prop_text(&output.props, Prop::ApplicationId).to_lowercase();
+    let binary = prop_text(&output.props, Prop::ApplicationProcessBinary).to_lowercase();
+    let media = prop_text(&output.props, Prop::MediaName);
+    let everything = format!("{name} {id} {binary}");
+    if NOT_CALLS.iter().any(|skip| everything.contains(skip)) {
+        return None;
+    }
+    Some(classify_call(&everything, &media))
+}
+
+/// Call application from the stream's application fields and media (tab) name.
+fn classify_call(application: &str, media: &str) -> CallApp {
+    let media_lower = media.to_lowercase();
+    if media.starts_with("Meet ") || media_lower.contains("google meet") {
+        CallApp::Meet
+    } else if application.contains("talk") || media_lower.contains("nextcloud talk") {
+        CallApp::Talk
+    } else if application.contains("karere") || application.contains("whatsapp") || media_lower.contains("whatsapp") {
+        CallApp::WhatsApp
+    } else if application.contains("teams") || media_lower.contains("teams") {
+        CallApp::Teams
+    } else if application.contains("zoom") || media_lower.contains("zoom") {
+        CallApp::Zoom
+    } else if application.contains("firefox") {
+        CallApp::Firefox
+    } else if application.contains("chrom") {
+        CallApp::Chromium
+    } else {
+        CallApp::Other
+    }
 }
 
 fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
@@ -419,6 +500,20 @@ fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
 mod tests {
     use super::*;
     use zbus::zvariant::Value;
+
+    #[test]
+    fn calls_are_recognised_from_the_stream_fields() {
+        assert_eq!(classify_call("firefox  firefox-esr", "Meet – unx-kgng-cja"), CallApp::Meet);
+        assert_eq!(classify_call("firefox  firefox-esr", "Some page"), CallApp::Firefox);
+        assert_eq!(
+            classify_call("nextcloud talk com.nextcloud.talk nextcloud talk", "WebRTC"),
+            CallApp::Talk
+        );
+        assert_eq!(classify_call("karere  karere", "Playback"), CallApp::WhatsApp);
+        assert_eq!(classify_call("chromium  chromium", "Microsoft Teams"), CallApp::Teams);
+        assert_eq!(classify_call("chromium  chromium", "x"), CallApp::Chromium);
+        assert_eq!(classify_call("obs  obs", "mic"), CallApp::Other);
+    }
 
     #[test]
     fn track_length_accepts_signed_and_unsigned_microseconds() {
