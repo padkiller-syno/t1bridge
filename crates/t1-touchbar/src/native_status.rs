@@ -5,7 +5,8 @@
 //!   subscribed to sink/source/server events and wakes only when they change, a
 //!   second one answers the queries;
 //! - D-Bus (`zbus`): one session connection kept open, short call timeout: display
-//!   power (Mutter), MPRIS player, Night Light;
+//!   power (Mutter), MPRIS player, Night Light; one system connection for the
+//!   active power profile (`power-profiles-daemon`);
 //! - display and keyboard backlight levels: read from sysfs;
 //! - GNOME settings (automatic brightness, EasyEffects bypass): read with `gsettings`
 //!   only when the dconf database file changes;
@@ -33,7 +34,7 @@ use zbus::names::InterfaceName;
 use zbus::zvariant::OwnedValue;
 
 use crate::desktop_provider::{DesktopCapabilities, DesktopState, OutputKind};
-use crate::stock_slice::CallApp;
+use crate::stock_slice::{CallApp, PowerProfile};
 
 const DBUS_TIMEOUT: Duration = Duration::from_millis(300);
 const PLAYER_LIST_TTL: Duration = Duration::from_secs(5);
@@ -67,6 +68,8 @@ struct SettingsCache {
 pub struct NativeStatus {
     audio: Arc<Mutex<Option<AudioState>>>,
     bus: Connection,
+    /// System bus, for `power-profiles-daemon`; `None` if it cannot be reached.
+    system_bus: Option<Connection>,
     player: Option<String>,
     player_checked: Option<Instant>,
     settings: SettingsCache,
@@ -94,9 +97,13 @@ impl NativeStatus {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        let system_bus = zbus::blocking::connection::Builder::system()
+            .ok()
+            .and_then(|builder| builder.method_timeout(DBUS_TIMEOUT).build().ok());
         Some(Self {
             audio,
             bus,
+            system_bus,
             player: None,
             player_checked: None,
             settings: SettingsCache::default(),
@@ -134,6 +141,7 @@ impl NativeStatus {
                 .runtime
                 .as_ref()
                 .is_some_and(|dir| dir.join("facetime-auto.off").exists()),
+            power_profile: self.power_profile(),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -144,17 +152,18 @@ impl NativeStatus {
     }
 
     fn property(&self, destination: &str, path: &str, interface: &str, name: &str) -> Option<OwnedValue> {
-        let proxy = PropertiesProxy::builder(&self.bus)
-            .destination(destination)
-            .ok()?
-            .path(path)
-            .ok()?
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .ok()?;
-        proxy
-            .get(InterfaceName::try_from(interface).ok()?, name)
-            .ok()
+        property_on(&self.bus, destination, path, interface, name)
+    }
+
+    fn power_profile(&self) -> Option<PowerProfile> {
+        let value = property_on(
+            self.system_bus.as_ref()?,
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ActiveProfile",
+        )?;
+        PowerProfile::from_name(&String::try_from(value).ok()?)
     }
 
     /// `facetime-auto` writes `camera` while it feeds the real camera.
@@ -280,6 +289,27 @@ fn backlight_percent(dir: &Path) -> Option<u8> {
     let level = read_number(&dir.join("brightness"))?;
     let maximum = read_number(&dir.join("max_brightness")).filter(|maximum| *maximum > 0)?;
     u8::try_from(((level * 100 + maximum / 2) / maximum).min(100)).ok()
+}
+
+/// One property read, without proxy caching (values change behind our back).
+fn property_on(
+    bus: &Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    name: &str,
+) -> Option<OwnedValue> {
+    let proxy = PropertiesProxy::builder(bus)
+        .destination(destination)
+        .ok()?
+        .path(path)
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .ok()?;
+    proxy
+        .get(InterfaceName::try_from(interface).ok()?, name)
+        .ok()
 }
 
 /// Keeps the shared audio state up to date; reconnects after any failure.

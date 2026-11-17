@@ -212,6 +212,8 @@ pub struct StockLevels {
     pub call_seconds: u32,
     /// The virtual camera is feeding the real camera to an application.
     pub camera_live: bool,
+    /// Active power profile; `None` without `power-profiles-daemon`.
+    pub power_profile: Option<PowerProfile>,
     /// The camera is cut on purpose (black frames, real camera off).
     pub camera_blocked: bool,
 }
@@ -255,6 +257,44 @@ pub enum AudioOutput {
     Usb,
 }
 
+/// Power profile of `power-profiles-daemon`, chosen on the system page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PowerProfile {
+    Saver,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    /// Name used by `power-profiles-daemon` (`ActiveProfile`, `powerprofilesctl`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Saver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "power-saver" => Some(Self::Saver),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Saver => "Économie",
+            Self::Balanced => "Équilibré",
+            Self::Performance => "Performance",
+        }
+    }
+}
+
 /// Pages of the normal row (fn released).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Page {
@@ -263,6 +303,8 @@ pub enum Page {
     Volume,
     Lights,
     System,
+    /// Behind the system page: battery, Radeon and power profiles.
+    Power,
     Apps,
     /// Shown while an application records from the microphone.
     Call,
@@ -299,6 +341,7 @@ pub enum StockAction {
     ToggleKeyboardLight,
     /// Camera cut on purpose (black frames, real camera off), or back.
     ToggleCamera,
+    SetPowerProfile(PowerProfile),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -360,6 +403,7 @@ enum Item {
     Memory,
     BatteryInfo,
     Gpu,
+    Profile(PowerProfile),
     CallInfo,
     CallMic,
     CallCamera,
@@ -415,6 +459,7 @@ const LIGHTS_PAGE: [Slot; 6] = [
     slot(Item::KeyboardToggle, 1_990, 180, 4),
 ];
 
+/// The battery and Radeon readings open the energy page.
 const SYSTEM_PAGE: [Slot; 6] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::CpuGraph, 278, 808, 1),
@@ -422,6 +467,17 @@ const SYSTEM_PAGE: [Slot; 6] = [
     slot(Item::Memory, 1_418, 240, 3),
     slot(Item::BatteryInfo, 1_674, 290, 4),
     slot(Item::Gpu, 1_980, 190, 5),
+];
+
+/// Battery, Radeon, then the three power profiles (the Radeon level follows the
+/// profile through `amdgpu-power-sync`).
+const POWER_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::BatteryInfo, 278, 420, 1),
+    slot(Item::Gpu, 714, 300, 2),
+    slot(Item::Profile(PowerProfile::Saver), 1_030, 374, 3),
+    slot(Item::Profile(PowerProfile::Balanced), 1_412, 374, 3),
+    slot(Item::Profile(PowerProfile::Performance), 1_794, 376, 3),
 ];
 
 /// Application and duration, microphone and camera, then speaker mute and volume.
@@ -704,6 +760,10 @@ impl StockBar {
             Item::KeyboardToggle => StockAction::ToggleKeyboardLight,
             Item::CallMic => StockAction::ToggleMic,
             Item::CallCamera => StockAction::ToggleCamera,
+            Item::Profile(profile) => StockAction::SetPowerProfile(profile),
+            Item::BatteryInfo | Item::Gpu if matches!(self.page, Page::System) => {
+                StockAction::OpenPage(Page::Power)
+            }
             Item::CpuGraph
             | Item::Thermal
             | Item::Memory
@@ -1069,6 +1129,18 @@ impl StockBar {
                     |deciwatts| format!("{level} · {} W", tenths(deciwatts)),
                 );
                 stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::Profile(profile) => {
+                let color = if levels.power_profile != Some(profile) {
+                    DIM_LABEL
+                } else {
+                    match profile {
+                        PowerProfile::Saver => PROGRESS_FILL,
+                        PowerProfile::Balanced => LABEL,
+                        PowerProfile::Performance => LOAD_HIGH,
+                    }
+                };
+                stock_art::draw_text(frame, bounds, profile.label(), color, Align::Center)?;
             }
         }
         Ok(())
@@ -1441,6 +1513,7 @@ impl StockBar {
             Page::Volume => &VOLUME_PAGE,
             Page::Lights => &LIGHTS_PAGE,
             Page::System => &SYSTEM_PAGE,
+            Page::Power => &POWER_PAGE,
             Page::Call => &CALL_PAGE,
         };
         slots
@@ -1485,6 +1558,7 @@ impl StockBar {
             | Item::Memory
             | Item::BatteryInfo
             | Item::Gpu
+            | Item::Profile(_)
             | Item::CallInfo
             | Item::CallCamera => true,
         }
@@ -1689,7 +1763,7 @@ mod tests {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
-        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call] {
+        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Power, Page::Call] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
             let mut right = bar.escape_right();
@@ -1737,9 +1811,31 @@ mod tests {
     }
 
     #[test]
+    fn system_readings_open_the_energy_page_and_its_keys_pick_a_profile() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
+        let system = bar.with_page(Page::System);
+        let centre = |bar: StockBar, kind: Item| {
+            let item = bar.page_items().into_iter().find(|item| item.item == kind).unwrap();
+            bar.action_at(at(item.bounds.x + item.bounds.width / 2), false)
+        };
+        assert_eq!(centre(system, Item::BatteryInfo), Some(StockAction::OpenPage(Page::Power)));
+        assert_eq!(centre(system, Item::Gpu), Some(StockAction::OpenPage(Page::Power)));
+        let power = bar.with_page(Page::Power);
+        assert_eq!(centre(power, Item::BatteryInfo), None);
+        for profile in [PowerProfile::Saver, PowerProfile::Balanced, PowerProfile::Performance] {
+            assert_eq!(
+                centre(power, Item::Profile(profile)),
+                Some(StockAction::SetPowerProfile(profile))
+            );
+            assert_eq!(PowerProfile::from_name(profile.name()), Some(profile));
+        }
+        assert_eq!(PowerProfile::from_name("turbo"), None);
+    }
+
+    #[test]
     fn secondary_pages_close_and_sliders_span_their_track() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all());
-        for page in [Page::Volume, Page::Lights, Page::System] {
+        for page in [Page::Volume, Page::Lights, Page::System, Page::Power] {
             let bar = bar.unwrap().with_page(page);
             assert_eq!(bar.page(), page);
             assert_eq!(bar.action_at(at(APPS_CLOSE_X + 10), false), Some(StockAction::ClosePage));
@@ -1800,6 +1896,7 @@ mod tests {
             call: Some(CallApp::Meet),
             call_seconds: 754,
             camera_live: true,
+            power_profile: Some(PowerProfile::Balanced),
             ..StockLevels::default()
         };
         let mut system = SystemInfo::default();
@@ -1823,6 +1920,7 @@ mod tests {
             ("volume", Page::Volume),
             ("lights", Page::Lights),
             ("system", Page::System),
+            ("energie", Page::Power),
             ("call", Page::Call),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];

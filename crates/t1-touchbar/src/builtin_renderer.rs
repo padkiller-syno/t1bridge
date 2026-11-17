@@ -853,6 +853,12 @@ impl RendererSession {
                 dispatch_desktop(provider, DesktopAction::ToggleNightLight);
                 Ok(())
             }
+            StockAction::SetPowerProfile(profile) => {
+                self.levels.power_profile = Some(profile);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
+                Ok(())
+            }
             StockAction::Escape | StockAction::Function(_) => unreachable!(),
         }
     }
@@ -1240,7 +1246,10 @@ impl RendererSession {
 
     /// Secondary pages close themselves once left untouched.
     fn advance_page(&mut self, now: Duration) {
-        let secondary = matches!(self.stock.page(), Page::Volume | Page::Lights | Page::System);
+        let secondary = matches!(
+            self.stock.page(),
+            Page::Volume | Page::Lights | Page::System | Page::Power
+        );
         if secondary
             && self.input.is_idle()
             && now.saturating_sub(self.page_touched_at) >= PAGE_TIMEOUT
@@ -1256,7 +1265,7 @@ impl RendererSession {
         let page = self.stock.page();
         if self.input.is_idle() {
             if self.levels.call.is_some() {
-                let replaceable = matches!(page, Page::Main | Page::Volume | Page::Lights | Page::System)
+                let replaceable = matches!(page, Page::Main | Page::Volume | Page::Lights | Page::System | Page::Power)
                     && !(page != Page::Main && now.saturating_sub(self.page_touched_at) < PAGE_TIMEOUT);
                 if !self.call_dismissed && replaceable {
                     self.set_page(Page::Call);
@@ -1306,7 +1315,7 @@ impl RendererSession {
     /// System readings, only while the meter or the system page is on screen.
     fn advance_system(&mut self, now: Duration) {
         let interval = match self.stock.page() {
-            Page::System => SYSTEM_PAGE_INTERVAL,
+            Page::System | Page::Power => SYSTEM_PAGE_INTERVAL,
             Page::Main => SYSTEM_METER_INTERVAL,
             _ => return,
         };
@@ -1441,6 +1450,7 @@ impl RendererSession {
             call_seconds: 0,
             camera_live: state.camera_live,
             camera_blocked: state.camera_blocked,
+            power_profile: state.power_profile,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -1990,7 +2000,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleAutoBrightness
         | StockAction::ToggleNightLight
         | StockAction::ToggleKeyboardLight
-        | StockAction::ToggleCamera => return None,
+        | StockAction::ToggleCamera
+        | StockAction::SetPowerProfile(_) => return None,
     })
 }
 

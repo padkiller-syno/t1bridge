@@ -89,6 +89,8 @@ pub struct DesktopState {
     /// Virtual camera feeding the real camera; camera cut on purpose.
     pub camera_live: bool,
     pub camera_blocked: bool,
+    /// Active `power-profiles-daemon` profile (`prof=power-saver|balanced|performance`).
+    pub power_profile: Option<crate::stock_slice::PowerProfile>,
 }
 
 /// Where the default sink plays.
@@ -123,6 +125,7 @@ pub enum DesktopAction {
     ToggleNightLight,
     /// Camera cut on purpose (black frames, real camera off), or back.
     ToggleCamera,
+    SetPowerProfile(crate::stock_slice::PowerProfile),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -458,6 +461,10 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::ToggleCamera) => {
             arguments.push(OsString::from("toggle-camera"));
         }
+        ProviderOperation::Desktop(DesktopAction::SetPowerProfile(profile)) => {
+            arguments.push(OsString::from("set-power-profile"));
+            arguments.push(OsString::from(profile.name()));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -630,6 +637,9 @@ fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
             Some(("auto", value)) => state.auto_brightness = Some(parse_flag(value)?),
             Some(("mic", value)) => state.mic_muted = Some(parse_flag(value)?),
             Some(("fx", value)) => state.effects = Some(parse_flag(value)?),
+            Some(("prof", value)) => {
+                state.power_profile = crate::stock_slice::PowerProfile::from_name(value);
+            }
             Some(("sink", value)) => {
                 state.output_kind = Some(match value {
                     "sp" => OutputKind::Speakers,
@@ -746,6 +756,7 @@ mod tests {
                 call: None,
                 camera_live: false,
                 camera_blocked: false,
+                power_profile: None,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,
