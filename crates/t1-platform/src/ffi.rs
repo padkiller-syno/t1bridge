@@ -320,6 +320,12 @@ unsafe extern "C" {
         second_listener_descriptor: *mut c_int,
     ) -> c_int;
     #[cfg(feature = "seqpacket")]
+    fn t1_seqpacket_wait_readable(
+        client_descriptor: c_int,
+        timeout_ms: c_int,
+        ready: *mut c_int,
+    ) -> c_int;
+    #[cfg(feature = "seqpacket")]
     fn t1_seqpacket_listener_ready(listener_descriptor: c_int, ready: *mut c_int) -> c_int;
     #[cfg(feature = "seqpacket")]
     fn t1_seqpacket_accept(listener_descriptor: c_int, client_descriptor: *mut c_int) -> c_int;
@@ -1456,6 +1462,15 @@ pub(super) fn peer_in_effective_group(client: RawFd) -> c_int {
 pub(super) fn effective_group_is_root_for_test() -> bool {
     // SAFETY: `getegid` has no arguments or failure return.
     unsafe { c_getegid() == 0 }
+}
+
+#[cfg(feature = "seqpacket")]
+pub(super) fn wait_readable(client: RawFd, timeout_ms: c_int) -> (c_int, bool) {
+    let mut ready = 0;
+    // SAFETY: `ready` is writable for one C `int`; `client` stays borrowed and
+    // open for the bounded poll, which reads no data.
+    let status = unsafe { t1_seqpacket_wait_readable(client, timeout_ms, &raw mut ready) };
+    (status, ready != 0)
 }
 
 #[cfg(feature = "seqpacket")]

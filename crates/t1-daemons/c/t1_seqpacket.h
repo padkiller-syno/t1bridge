@@ -73,6 +73,13 @@ enum t1_seqpacket_status t1_seqpacket_listener_ready(
 	int listener_descriptor, int *ready);
 
 /*
+ * Wait up to timeout_ms for a connected client to become readable. Hang-up or
+ * error also reports ready, so the following receive surfaces the condition.
+ */
+enum t1_seqpacket_status t1_seqpacket_wait_readable(int client_descriptor,
+	int timeout_ms, int *ready);
+
+/*
  * Accept from a caller-owned AF_UNIX SOCK_SEQPACKET listener. The returned
  * descriptor is close-on-exec and nonblocking. This function never creates,
  * binds, listens on, or assigns a path to a socket.

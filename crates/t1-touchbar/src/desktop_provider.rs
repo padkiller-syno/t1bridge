@@ -64,6 +64,20 @@ pub struct DesktopState {
     /// True only while a provider advertising display power reports the
     /// desktop display off. An absent or failed provider never blanks.
     pub display_off: bool,
+    /// Optional `key=value` extras after the fixed fields: MPRIS playback
+    /// (`play=0|1`) and display/keyboard levels in percent (`disp=`, `kbd=`).
+    pub playing: Option<bool>,
+    pub display_brightness: Option<u8>,
+    pub keyboard_backlight: Option<u8>,
+    /// Sound goes to headphones or Bluetooth (`out=1`); GNOME Night Light is
+    /// currently tinting the screen (`night=1`).
+    pub external_output: bool,
+    pub night_light: bool,
+    /// MPRIS track position and length in milliseconds (`pos=`, `len=`).
+    pub track_position_ms: Option<u64>,
+    pub track_length_ms: Option<u64>,
+    /// GNOME automatic brightness (`auto=0|1`).
+    pub auto_brightness: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +89,8 @@ pub enum DesktopAction {
     MediaNext,
     ShowDisplayBrightness,
     ShowKeyboardBacklight,
+    /// Launches the application on this line of the provider's list.
+    LaunchApp(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -342,6 +358,10 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::ShowKeyboardBacklight) => {
             arguments.push(OsString::from("show-keyboard-backlight"));
         }
+        ProviderOperation::Desktop(DesktopAction::LaunchApp(index)) => {
+            arguments.push(OsString::from("launch-app"));
+            arguments.push(OsString::from(index.to_string()));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -439,9 +459,14 @@ fn finish_status(status: ExitStatus, output: Vec<u8>) -> Result<Vec<u8>, Desktop
 
 fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
     let text = std::str::from_utf8(output).map_err(|_| DesktopProviderError::Status)?;
-    let fields: Vec<_> = text.split_ascii_whitespace().collect();
+    let tokens: Vec<_> = text.split_ascii_whitespace().collect();
+    let fixed = tokens
+        .iter()
+        .position(|token| token.contains('='))
+        .unwrap_or(tokens.len());
+    let (fields, extras) = tokens.split_at(fixed);
     let (magic, version, capability_field, volume_field, muted_field, display_field) =
-        match fields.as_slice() {
+        match fields {
             [magic, version, capabilities, volume, muted] => {
                 (*magic, *version, *capabilities, *volume, *muted, None)
             }
@@ -490,12 +515,41 @@ fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
         (false, None) => false,
         _ => return Err(DesktopProviderError::Status),
     };
-    Ok(DesktopState {
+    let mut state = DesktopState {
         capabilities,
         volume,
         muted,
         display_off,
-    })
+        ..DesktopState::default()
+    };
+    for extra in extras {
+        match extra.split_once('=') {
+            Some(("play", value)) => state.playing = Some(parse_flag(value)?),
+            Some(("disp", value)) => state.display_brightness = Some(parse_percent(value)?),
+            Some(("kbd", value)) => state.keyboard_backlight = Some(parse_percent(value)?),
+            Some(("out", value)) => state.external_output = parse_flag(value)?,
+            Some(("night", value)) => state.night_light = parse_flag(value)?,
+            Some(("pos", value)) => state.track_position_ms = Some(parse_millis(value)?),
+            Some(("len", value)) => state.track_length_ms = Some(parse_millis(value)?),
+            Some(("auto", value)) => state.auto_brightness = Some(parse_flag(value)?),
+            _ => return Err(DesktopProviderError::Status),
+        }
+    }
+    Ok(state)
+}
+
+fn parse_millis(field: &str) -> Result<u64, DesktopProviderError> {
+    field
+        .parse::<u64>()
+        .map_err(|_| DesktopProviderError::Status)
+}
+
+fn parse_percent(field: &str) -> Result<u8, DesktopProviderError> {
+    field
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
+        .ok_or(DesktopProviderError::Status)
 }
 
 fn parse_flag(field: &str) -> Result<bool, DesktopProviderError> {
@@ -524,6 +578,7 @@ mod tests {
                 volume: Some(42),
                 muted: true,
                 display_off: false,
+                ..DesktopState::default()
             })
         );
         assert_eq!(
@@ -533,6 +588,7 @@ mod tests {
                 volume: None,
                 muted: false,
                 display_off: false,
+                ..DesktopState::default()
             })
         );
     }
@@ -546,6 +602,7 @@ mod tests {
                 volume: Some(42),
                 muted: false,
                 display_off: true,
+                ..DesktopState::default()
             })
         );
         assert_eq!(
@@ -555,6 +612,7 @@ mod tests {
                 volume: None,
                 muted: false,
                 display_off: false,
+                ..DesktopState::default()
             })
         );
         for invalid in [
@@ -563,6 +621,35 @@ mod tests {
             b"T1BRIDGE-DESKTOP 1 16 - - -",
             b"T1BRIDGE-DESKTOP 1 1 42 0 1",
             b"T1BRIDGE-DESKTOP 1 17 42 0",
+        ] {
+            assert_eq!(parse_status(invalid), Err(DesktopProviderError::Status));
+        }
+    }
+
+    #[test]
+    fn status_parser_reads_optional_level_extras() {
+        assert_eq!(
+            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0\n"),
+            Ok(DesktopState {
+                capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
+                volume: Some(42),
+                muted: false,
+                display_off: false,
+                playing: Some(true),
+                display_brightness: Some(55),
+                keyboard_backlight: Some(0),
+                external_output: true,
+                night_light: true,
+                track_position_ms: Some(1_500),
+                track_length_ms: Some(180_000),
+                auto_brightness: Some(false),
+            })
+        );
+        for invalid in [
+            b"T1BRIDGE-DESKTOP 1 1 42 0 disp=101".as_slice(),
+            b"T1BRIDGE-DESKTOP 1 1 42 0 play=2",
+            b"T1BRIDGE-DESKTOP 1 1 42 0 other=1",
+            b"T1BRIDGE-DESKTOP 1 1 42 kbd=3 0",
         ] {
             assert_eq!(parse_status(invalid), Err(DesktopProviderError::Status));
         }

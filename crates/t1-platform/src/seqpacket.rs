@@ -365,6 +365,18 @@ impl<'fd> SeqPacketClient<'fd> {
         Ok(peer_closed)
     }
 
+    /// Sleeps until a packet (or hang-up) is pending, at most `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error when the bounded readiness poll fails.
+    pub fn wait_readable(self, timeout: std::time::Duration) -> Result<bool, SeqPacketError> {
+        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let (status, ready) = ffi::wait_readable(self.descriptor.as_raw_fd(), millis);
+        check(status)?;
+        Ok(ready)
+    }
+
     /// Receives one complete packet without blocking.
     ///
     /// # Errors

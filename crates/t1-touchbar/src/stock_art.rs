@@ -16,22 +16,52 @@ pub(crate) enum Symbol {
     KeyboardUp,
     Previous,
     PlayPause,
+    Play,
+    Pause,
+    Apps,
+    Close,
     Next,
     Mute,
     VolumeDown,
     VolumeUp,
 }
 
-pub(crate) fn draw_rounded_plate(
+/// Rounded plate shaded from `top` to `bottom`, one blended row at a time.
+pub(crate) fn draw_gradient_plate(
     frame: &mut Xrgb8888Frame<'_>,
     bounds: Rectangle,
     radius: u32,
-    color: Rgb,
+    top: Rgb,
+    bottom: Rgb,
 ) -> Result<(), FramebufferError> {
-    let width = bounds.width;
-    let height = bounds.height;
+    let mask = rounded_mask(bounds.width, bounds.height, radius);
+    let row_length = usize::try_from(bounds.width).unwrap_or(0);
+    let span = bounds.height.saturating_sub(1).max(1);
+    for (row, alpha) in (0..bounds.height).zip(mask.chunks_exact(row_length)) {
+        let mix = |from: u8, to: u8| {
+            let value = (u32::from(from) * (span - row) + u32::from(to) * row + span / 2) / span;
+            u8::try_from(value).unwrap_or(u8::MAX)
+        };
+        frame.blend_mask(
+            Rectangle {
+                y: bounds.y + row,
+                height: 1,
+                ..bounds
+            },
+            alpha,
+            Rgb {
+                red: mix(top.red, bottom.red),
+                green: mix(top.green, bottom.green),
+                blue: mix(top.blue, bottom.blue),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn rounded_mask(width: u32, height: u32, radius: u32) -> Vec<u8> {
     let radius = f64::from(radius.min(width / 2).min(height / 2));
-    let mask = rasterize(width, height, |x, y| {
+    rasterize(width, height, |x, y| {
         let left = radius;
         let right = f64::from(width) - radius;
         let top = radius;
@@ -44,8 +74,7 @@ pub(crate) fn draw_rounded_plate(
         let dx = x - center_x;
         let dy = y - center_y;
         dx * dx + dy * dy <= radius * radius
-    });
-    frame.blend_mask(bounds, &mask, color)
+    })
 }
 
 pub(crate) fn draw_label(
@@ -85,6 +114,99 @@ pub(crate) fn draw_label_with_opacity(
     )
 }
 
+/// Full-color launcher icon (straight-alpha RGBA), loaded at runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl AppIcon {
+    /// Parses `width:u32le height:u32le` followed by RGBA rows.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let width = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        let height = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        let rgba = bytes.get(8..)?.to_vec();
+        let valid = (1..=NATIVE_PLATE_HEIGHT).contains(&width)
+            && (1..=NATIVE_PLATE_HEIGHT).contains(&height)
+            && rgba.len() == usize::try_from(width * height * 4).ok()?;
+        valid.then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Centers a launcher icon in `bounds`, skipped when it does not fit.
+pub(crate) fn draw_app_icon(
+    frame: &mut Xrgb8888Frame<'_>,
+    bounds: Rectangle,
+    icon: &AppIcon,
+) -> Result<(), FramebufferError> {
+    if icon.width > bounds.width || icon.height > bounds.height {
+        return Ok(());
+    }
+    frame.blend_rgba(
+        Rectangle {
+            x: bounds.x + (bounds.width - icon.width) / 2,
+            y: bounds.y + (bounds.height - icon.height) / 2,
+            width: icon.width,
+            height: icon.height,
+        },
+        &icon.rgba,
+    )
+}
+
+/// Antialiased filled circle of `size` pixels.
+pub(crate) fn rounded_dot(size: u32) -> Vec<u8> {
+    let radius = f64::from(size) / 2.0;
+    rasterize(size, size, |x, y| {
+        let dx = x - radius;
+        let dy = y - radius;
+        dx * dx + dy * dy <= radius * radius
+    })
+}
+
+/// Lays `text` out in the embedded font as one alpha mask (`width`, pixels),
+/// cut with an ellipsis to fit `max_width`; unknown characters become `?`.
+pub(crate) fn text_mask(text: &str, max_width: u32) -> (u32, Vec<u8>) {
+    let glyph = |ch: char| {
+        crate::overlay_font::GLYPHS
+            .iter()
+            .find(|(c, _, _)| *c == ch)
+            .or_else(|| crate::overlay_font::GLYPHS.iter().find(|(c, _, _)| *c == '?'))
+            .map(|(_, width, pixels)| (*width, *pixels))
+    };
+    let mut glyphs: Vec<(u32, &[u8])> = text.chars().filter_map(glyph).collect();
+    let total = |glyphs: &[(u32, &[u8])]| glyphs.iter().map(|(width, _)| width).sum::<u32>();
+    if total(&glyphs) > max_width {
+        let ellipsis = glyph('…');
+        let room = max_width.saturating_sub(ellipsis.map_or(0, |(width, _)| width));
+        while !glyphs.is_empty() && total(&glyphs) > room {
+            glyphs.pop();
+        }
+        glyphs.extend(ellipsis);
+    }
+    let width = total(&glyphs);
+    let height = crate::overlay_font::LINE_HEIGHT;
+    let mut mask = vec![0_u8; usize::try_from(width * height).unwrap_or(0)];
+    let mut left = 0_u32;
+    for (glyph_width, pixels) in glyphs {
+        for row in 0..height {
+            for column in 0..glyph_width {
+                let source = usize::try_from(row * glyph_width + column).unwrap_or(0);
+                let target = usize::try_from(row * width + left + column).unwrap_or(0);
+                mask[target] = pixels[source];
+            }
+        }
+        left += glyph_width;
+    }
+    (width, mask)
+}
+
 pub(crate) fn draw_symbol(
     frame: &mut Xrgb8888Frame<'_>,
     bounds: Rectangle,
@@ -98,6 +220,10 @@ pub(crate) fn draw_symbol(
         Symbol::KeyboardUp => stock_icons::KEYBOARD_UP,
         Symbol::Previous => stock_icons::PREVIOUS,
         Symbol::PlayPause => stock_icons::PLAY_PAUSE,
+        Symbol::Play => stock_icons::PLAY,
+        Symbol::Pause => stock_icons::PAUSE,
+        Symbol::Apps => stock_icons::APPS,
+        Symbol::Close => stock_icons::CLOSE,
         Symbol::Next => stock_icons::NEXT,
         Symbol::Mute => stock_icons::MUTE,
         Symbol::VolumeDown => stock_icons::VOLUME_DOWN,

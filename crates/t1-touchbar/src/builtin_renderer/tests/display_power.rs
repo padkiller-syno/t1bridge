@@ -12,6 +12,7 @@ fn display_off_blanks_the_frame_and_drops_contacts_until_power_returns() {
         volume: None,
         muted: false,
         display_off: true,
+        ..DesktopState::default()
     };
     session.set_desktop_state(off).expect("apply display off");
     assert!(session.display_off);
@@ -58,6 +59,7 @@ fn display_power_applies_under_an_active_touch_while_layout_waits() {
         volume: Some(50),
         muted: false,
         display_off: true,
+        ..DesktopState::default()
     };
     session
         .set_desktop_state(state)
@@ -110,7 +112,7 @@ fn blanking_cancels_timer_actions_before_another_input_frame() {
     let hardware = SeqPacketClient::new(hardware.as_fd());
     let mut packet = vec![0; MAX_PACKET_LENGTH];
     session
-        .observe_input(input(1, false, vec![contact(1, 13, 8)]))
+        .observe_input(input(1, false, vec![contact(1, 20, 8)]))
         .unwrap();
     session
         .advance(HOLD_REPEAT_DELAY, &connection, None)
@@ -149,7 +151,7 @@ fn blanking_cancels_timer_actions_before_another_input_frame() {
     assert!(outcome.actions.is_empty());
     session.apply_pending_desktop_state().unwrap();
     session
-        .observe_input(input(3, false, vec![contact(2, 13, 8)]))
+        .observe_input(input(3, false, vec![contact(2, 20, 8)]))
         .unwrap();
     session
         .advance(

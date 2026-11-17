@@ -20,6 +20,7 @@ use t1_touchbar_hw::wire::{
 
 use crate::desktop_provider::{DesktopAction, DesktopCapabilities, DesktopProvider, DesktopState};
 use crate::framebuffer::Xrgb8888Frame;
+use crate::stock_art::AppIcon;
 use crate::gesture::{DisplayContact, GestureEngine, GestureSettings};
 use crate::overlay_state::{OverlayState, OverlayWatcher};
 use crate::stock_slice::{
@@ -33,9 +34,17 @@ const MAX_PENDING_REQUESTS: usize = 64;
 const SEND_ATTEMPTS: usize = 64;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(2);
 const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(5);
+/// With nothing animating, the loop sleeps on the socket this long at most:
+/// touches and acks still wake it at once; provider and overlay polls lag ≤ 100 ms.
+const IDLE_RECEIVE_WAIT: Duration = Duration::from_millis(100);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const VOLUME_STEP_PERCENT: u8 = 6;
+/// One of the 16 hardware brightness steps, for the optimistic gauge.
+const BRIGHTNESS_STEP_PERCENT: u8 = 6;
+/// After a local change, provider polls (up to 1 s stale) cannot roll levels back.
+const LOCAL_LEVEL_GRACE: Duration = Duration::from_millis(1_200);
+const GAUGE_EASE_INTERVAL: Duration = Duration::from_millis(16);
 const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
@@ -125,7 +134,15 @@ fn run_once(provider: Option<&DesktopProvider>) -> Result<(), BuiltinRendererErr
         if let Some(envelope) = connection.try_receive_service(Some(dimensions))? {
             session.handle_with_provider(envelope, &connection, provider)?;
         } else {
-            thread::sleep(RECEIVE_RETRY_DELAY);
+            let wait = if session.needs_frequent_ticks() {
+                RECEIVE_RETRY_DELAY
+            } else {
+                IDLE_RECEIVE_WAIT
+            };
+            // a poll failure falls back to the old fixed nap instead of spinning
+            if connection.client().wait_readable(wait).is_err() {
+                thread::sleep(RECEIVE_RETRY_DELAY);
+            }
         }
     }
 }
@@ -339,6 +356,15 @@ struct RendererSession {
     pending_desktop_state: Option<DesktopState>,
     display_off: bool,
     levels: StockLevels,
+    shown_levels: StockLevels,
+    levels_grace_until: Duration,
+    gauge_last_update: Duration,
+    track: Option<TrackClock>,
+    apps: Vec<AppIcon>,
+    touch_context: Option<TouchIdContext>,
+    touch_misses: u8,
+    touch_attempt_start: Duration,
+    touch_timer_px: u32,
     touch_id: TouchIdOverlay,
     overlay_state: Option<OverlayState>,
     overlay_visual_state: Option<OverlayState>,
@@ -390,6 +416,15 @@ impl RendererSession {
             pending_desktop_state: None,
             display_off: false,
             levels: StockLevels::default(),
+            shown_levels: StockLevels::default(),
+            levels_grace_until: Duration::ZERO,
+            gauge_last_update: Duration::ZERO,
+            track: None,
+            apps: Vec::new(),
+            touch_context: None,
+            touch_misses: 0,
+            touch_attempt_start: Duration::ZERO,
+            touch_timer_px: 0,
             touch_id,
             overlay_state: None,
             overlay_visual_state: None,
@@ -636,6 +671,9 @@ impl RendererSession {
         }
         match action {
             StockAction::StepDisplayBrightness(direction) => {
+                self.levels.display_brightness =
+                    step_level(self.levels.display_brightness, direction, BRIGHTNESS_STEP_PERCENT);
+                self.hold_local_levels();
                 let feedback = self
                     .desktop_state
                     .capabilities
@@ -648,6 +686,9 @@ impl RendererSession {
                 )
             }
             StockAction::StepKeyboardBacklight(direction) => {
+                self.levels.keyboard_backlight =
+                    step_level(self.levels.keyboard_backlight, direction, BRIGHTNESS_STEP_PERCENT);
+                self.hold_local_levels();
                 let feedback = self
                     .desktop_state
                     .capabilities
@@ -661,7 +702,7 @@ impl RendererSession {
             }
             StockAction::ToggleMute => {
                 self.levels.muted = !self.levels.muted;
-                self.dirty = true;
+                self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::ToggleMute);
                 Ok(())
             }
@@ -672,7 +713,7 @@ impl RendererSession {
                     StepDirection::Up => current.saturating_add(VOLUME_STEP_PERCENT).min(100),
                 };
                 self.levels.volume = Some(value);
-                self.dirty = true;
+                self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::SetVolume(value));
                 Ok(())
             }
@@ -681,11 +722,26 @@ impl RendererSession {
                 Ok(())
             }
             StockAction::MediaPlayPause => {
+                self.levels.playing = self.levels.playing.map(|playing| !playing);
+                self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::MediaPlayPause);
                 Ok(())
             }
             StockAction::MediaNext => {
                 dispatch_desktop(provider, DesktopAction::MediaNext);
+                Ok(())
+            }
+            StockAction::ToggleApps => {
+                let open = !self.stock.apps_open();
+                if open {
+                    self.apps = load_app_icons();
+                }
+                self.set_apps_page(open);
+                Ok(())
+            }
+            StockAction::LaunchApp(index) => {
+                dispatch_desktop(provider, DesktopAction::LaunchApp(index));
+                self.set_apps_page(false);
                 Ok(())
             }
             StockAction::Escape | StockAction::Function(_) => unreachable!(),
@@ -745,6 +801,7 @@ impl RendererSession {
             self.frame.as_mut_slice().fill(0);
             return Ok(());
         }
+        let touch_view = (self.overlay_opacity > 0).then(|| self.touch_view()).flatten();
         let mut frame = Xrgb8888Frame::new(
             self.dimensions.width(),
             self.dimensions.height(),
@@ -754,7 +811,18 @@ impl RendererSession {
         .map_err(|_| BuiltinRendererError::Frame)?;
         let fn_visible = self.input.fn_pressed() && self.overlay_visual_state.is_none();
         self.stock
-            .render_pressed(&mut frame, fn_visible, self.levels, self.input.pressed())
+            .render_with_apps(
+                &mut frame,
+                fn_visible,
+                StockLevels {
+                    display_brightness: self.shown_levels.display_brightness,
+                    keyboard_backlight: self.shown_levels.keyboard_backlight,
+                    volume: self.shown_levels.volume,
+                    ..self.levels
+                },
+                self.input.pressed(),
+                &self.apps,
+            )
             .map_err(|_| BuiltinRendererError::Frame)?;
         if self.overlay_opacity > 0 {
             let left = self.stock.escape_right();
@@ -777,6 +845,9 @@ impl RendererSession {
                     .map_err(|_| BuiltinRendererError::Frame)?;
             }
         }
+        if let Some(view) = &touch_view {
+            draw_touch_context(&mut frame, view).map_err(|_| BuiltinRendererError::Frame)?;
+        }
         self.touch_id
             .render_with_progress(
                 &mut frame,
@@ -793,6 +864,9 @@ impl RendererSession {
             return;
         }
         let state_changed = self.overlay_state != state;
+        if state_changed {
+            self.track_touch_attempts(self.overlay_state, state);
+        }
         self.overlay_state = state;
         self.enrollment_progress = progress;
         self.enrollment_progress_start = self.enrollment_progress_visual;
@@ -832,6 +906,9 @@ impl RendererSession {
         self.now = now;
         self.advance_overlay_fade(now);
         self.advance_enrollment_progress(now);
+        self.advance_track(now);
+        self.advance_touch_timer();
+        self.advance_gauges(now);
         if !self.display_off
             && !self.input.wait_for_touch_release
             && let Some(action) = self.input.take_repeat(now)
@@ -839,6 +916,129 @@ impl RendererSession {
             self.dispatch(action, connection, provider)?;
         }
         self.submit_if_ready(connection)
+    }
+
+    /// Touch ID context: each `pam_fprintd` try is its own overlay session, so the
+    /// miss count lives as long as the PAM request (same context timestamp).
+    fn track_touch_attempts(&mut self, previous: Option<OverlayState>, next: Option<OverlayState>) {
+        match next {
+            Some(OverlayState::Authenticate | OverlayState::Approve) if previous.is_none() => {
+                let context = load_touch_context();
+                let same_request = matches!(
+                    (&context, &self.touch_context),
+                    (Some(new), Some(old)) if new.timestamp == old.timestamp
+                );
+                if !same_request {
+                    self.touch_misses = 0;
+                }
+                self.touch_context = context;
+                self.touch_attempt_start = self.now;
+            }
+            Some(OverlayState::Authenticate | OverlayState::Approve) => {
+                self.touch_attempt_start = self.now;
+            }
+            Some(OverlayState::Retry) => {
+                self.touch_misses = self.touch_misses.saturating_add(1);
+                self.touch_attempt_start = self.now;
+            }
+            _ => {}
+        }
+    }
+
+    /// Redraws only when the countdown bar loses a pixel.
+    fn advance_touch_timer(&mut self) {
+        if !matches!(
+            self.overlay_visual_state,
+            Some(OverlayState::Authenticate | OverlayState::Approve)
+        ) {
+            return;
+        }
+        let pixels = self.touch_timer_width(self.touch_panel().map_or(0, |panel| panel.width));
+        if pixels != self.touch_timer_px {
+            self.touch_timer_px = pixels;
+            self.dirty = true;
+        }
+    }
+
+    /// Free span between escape and the Touch ID indicator.
+    fn touch_panel(&self) -> Option<crate::framebuffer::Rectangle> {
+        let state = self.overlay_visual_state?;
+        let indicator = self.touch_id.bounds(state)?;
+        let left = self.stock.escape_right() + TOUCH_PANEL_MARGIN;
+        let right = indicator.x.checked_sub(TOUCH_PANEL_MARGIN)?;
+        (right > left + TOUCH_PANEL_MARGIN).then(|| crate::framebuffer::Rectangle {
+            x: left,
+            y: 0,
+            width: right - left,
+            height: self.dimensions.height(),
+        })
+    }
+
+    fn touch_timer_width(&self, span: u32) -> u32 {
+        let Some(context) = &self.touch_context else {
+            return 0;
+        };
+        let total = context.timeout.as_millis().max(1);
+        let left = context
+            .timeout
+            .saturating_sub(self.now.saturating_sub(self.touch_attempt_start))
+            .as_millis();
+        u32::try_from(u128::from(span) * left / total).unwrap_or(0)
+    }
+
+    /// Snapshot of what the Touch ID panel shows, taken before the frame is borrowed.
+    fn touch_view(&self) -> Option<TouchView> {
+        let context = self.touch_context.clone()?;
+        let panel = self.touch_panel()?;
+        let state = self.overlay_visual_state?;
+        (state != OverlayState::Enrollment).then(|| TouchView {
+            timer: self.touch_timer_width(panel.width),
+            urgent: self.now.saturating_sub(self.touch_attempt_start) + Duration::from_secs(5)
+                >= context.timeout,
+            context,
+            panel,
+            state,
+            misses: self.touch_misses,
+            opacity: self.overlay_opacity,
+        })
+    }
+
+    /// Moves the track progress with the local clock between provider polls.
+    fn advance_track(&mut self, now: Duration) {
+        let playing = self.levels.playing == Some(true);
+        let progress = self.track.map(|track| track.permille(now, playing));
+        if self.levels.progress != progress {
+            self.levels.progress = progress;
+            self.dirty = true;
+        }
+    }
+
+    /// Eases displayed gauge levels toward their targets in a few frames.
+    fn advance_gauges(&mut self, now: Duration) {
+        if self.shown_levels == self.levels
+            || now.saturating_sub(self.gauge_last_update) < GAUGE_EASE_INTERVAL
+        {
+            return;
+        }
+        self.gauge_last_update = now;
+        self.shown_levels = StockLevels {
+            display_brightness: ease_level(
+                self.shown_levels.display_brightness,
+                self.levels.display_brightness,
+            ),
+            keyboard_backlight: ease_level(
+                self.shown_levels.keyboard_backlight,
+                self.levels.keyboard_backlight,
+            ),
+            volume: ease_level(self.shown_levels.volume, self.levels.volume),
+            ..self.levels
+        };
+        self.dirty = true;
+    }
+
+    fn hold_local_levels(&mut self) {
+        self.levels_grace_until = self.now + LOCAL_LEVEL_GRACE;
+        self.dirty = true;
     }
 
     fn advance_overlay_fade(&mut self, now: Duration) {
@@ -888,7 +1088,41 @@ impl RendererSession {
         self.dirty = true;
     }
 
+    /// Whether something advances on its own and needs the 5 ms loop: a frame to
+    /// send, an active touch or key repeat, a fade or gauge easing, or the Touch ID
+    /// countdown. Otherwise the loop can sleep until input arrives.
+    fn needs_frequent_ticks(&self) -> bool {
+        self.dirty
+            || !self.input.is_idle()
+            || self.overlay_opacity != self.overlay_target_opacity
+            || self.overlay_visual_state.is_some()
+            || self.enrollment_progress_visual != self.enrollment_progress_target
+            || self.shown_levels.display_brightness != self.levels.display_brightness
+            || self.shown_levels.keyboard_backlight != self.levels.keyboard_backlight
+            || self.shown_levels.volume != self.levels.volume
+    }
+
+    /// Rebuilds the bar geometry for the launcher entries and page state.
+    fn set_apps_page(&mut self, open: bool) {
+        let count = u8::try_from(self.apps.len()).unwrap_or(u8::MAX);
+        let stock = self.stock.with_apps(count, open);
+        if stock != self.stock {
+            self.stock = stock;
+            self.input.set_stock(stock);
+        }
+        self.dirty = true;
+    }
+
+    /// Picks up launcher icons written by the desktop provider's helper.
+    fn sync_app_icons(&mut self) {
+        if app_icon_count() != self.apps.len() {
+            self.apps = load_app_icons();
+            self.set_apps_page(self.stock.apps_open());
+        }
+    }
+
     fn set_desktop_state(&mut self, state: DesktopState) -> Result<(), BuiltinRendererError> {
+        self.sync_app_icons();
         // Display power follows the desktop immediately, even under an active
         // touch: a dark panel must not keep showing controls.
         if self.display_off != state.display_off {
@@ -898,12 +1132,13 @@ impl RendererSession {
             }
             self.dirty = true;
         }
-        if self.desktop_state == state && self.pending_desktop_state.is_none() {
-            if self.levels.volume != state.volume || self.levels.muted != state.muted {
-                self.levels.volume = state.volume;
-                self.levels.muted = state.muted;
-                self.dirty = true;
-            }
+        // Levels never change the layout: adopt them at once, even mid-touch,
+        // so gauges follow a held brightness or volume key.
+        if self.desktop_state.capabilities == state.capabilities
+            && self.pending_desktop_state.is_none()
+        {
+            self.desktop_state = state;
+            self.adopt_levels(state);
             return Ok(());
         }
         if !self.input.is_idle() {
@@ -930,15 +1165,48 @@ impl RendererSession {
             self.dimensions.height(),
             capabilities,
         )
-        .map_err(|_| BuiltinRendererError::Negotiation)?;
+        .map_err(|_| BuiltinRendererError::Negotiation)?
+        .with_apps(
+            u8::try_from(self.apps.len()).unwrap_or(u8::MAX),
+            self.stock.apps_open(),
+        );
         self.stock = stock;
         self.input.set_stock(stock);
-        self.levels.volume = state.volume;
-        self.levels.muted = state.muted;
+        self.adopt_levels(state);
         self.desktop_state = state;
         self.pending_desktop_state = None;
         self.dirty = true;
         Ok(())
+    }
+
+    fn adopt_levels(&mut self, state: DesktopState) {
+        self.track = match (state.track_position_ms, state.track_length_ms) {
+            (Some(position_ms), Some(length_ms)) if length_ms > 0 => Some(TrackClock {
+                position_ms,
+                length_ms,
+                at: self.now,
+            }),
+            _ => None,
+        };
+        self.levels.auto_brightness = state.auto_brightness;
+        if self.now < self.levels_grace_until {
+            return;
+        }
+        let levels = StockLevels {
+            display_brightness: state.display_brightness,
+            keyboard_backlight: state.keyboard_backlight,
+            volume: state.volume,
+            muted: state.muted,
+            playing: state.playing,
+            external_output: state.external_output,
+            night_light: state.night_light,
+            progress: self.levels.progress,
+            auto_brightness: state.auto_brightness,
+        };
+        if self.levels != levels {
+            self.levels = levels;
+            self.dirty = true;
+        }
     }
 
     fn allocate_request(&mut self, kind: PendingRequest) -> Result<u32, BuiltinRendererError> {
@@ -957,6 +1225,233 @@ impl RendererSession {
             self.next_frame_id = 1;
         }
         current
+    }
+}
+
+/// What the PAM request is about, written by the `pam_exec` helper just before
+/// `pam_fprintd` (`key=value` lines: `ts`, `label`, `tries`, `timeout`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TouchIdContext {
+    timestamp: u64,
+    label: String,
+    tries: u8,
+    timeout: Duration,
+}
+
+/// Everything the Touch ID panel needs for one frame.
+struct TouchView {
+    context: TouchIdContext,
+    panel: crate::framebuffer::Rectangle,
+    state: OverlayState,
+    misses: u8,
+    timer: u32,
+    urgent: bool,
+    opacity: u8,
+}
+
+/// What is being authorized, remaining tries and time left for this try.
+fn draw_touch_context(
+    frame: &mut Xrgb8888Frame<'_>,
+    view: &TouchView,
+) -> Result<(), crate::framebuffer::FramebufferError> {
+    use crate::framebuffer::Rectangle;
+    let panel = view.panel;
+    let fade = |alpha: u8| {
+        u8::try_from((u16::from(alpha) * u16::from(view.opacity) + 127) / 255).unwrap_or(u8::MAX)
+    };
+    let live = view.state != OverlayState::Success;
+    let tries = view.context.tries;
+    // tries, right-aligned: lit = still available, dim = used (red right after a miss)
+    let dot = TOUCH_DOT_SIZE;
+    let dots_width = u32::from(tries) * (dot + TOUCH_DOT_GAP);
+    let mut text_right = panel.x + panel.width;
+    if live && tries > 0 && dots_width < panel.width {
+        let mask: Vec<u8> = crate::stock_art::rounded_dot(dot).iter().map(|a| fade(*a)).collect();
+        for index in 0..tries {
+            let used = index >= tries.saturating_sub(view.misses);
+            let color = match (used, view.state) {
+                (true, OverlayState::Retry) => TOUCH_MISS,
+                (true, _) => TOUCH_DIM,
+                (false, _) => TOUCH_TEXT,
+            };
+            frame.blend_mask(
+                Rectangle {
+                    x: panel.x + panel.width - dots_width + u32::from(index) * (dot + TOUCH_DOT_GAP),
+                    y: (panel.height - dot) / 2,
+                    width: dot,
+                    height: dot,
+                },
+                &mask,
+                color,
+            )?;
+        }
+        text_right = text_right.saturating_sub(dots_width + TOUCH_PANEL_MARGIN);
+    }
+    let (width, mask) =
+        crate::stock_art::text_mask(&view.context.label, text_right.saturating_sub(panel.x));
+    let height = crate::overlay_font::LINE_HEIGHT.min(panel.height);
+    if width > 0 {
+        let mask: Vec<u8> = mask.iter().map(|a| fade(*a)).collect();
+        frame.blend_mask(
+            Rectangle {
+                x: panel.x,
+                y: (panel.height - height) / 2,
+                width,
+                height,
+            },
+            &mask,
+            TOUCH_TEXT,
+        )?;
+    }
+    if live && view.state != OverlayState::Retry && view.timer > 0 {
+        frame.blend_rectangle(
+            Rectangle {
+                x: panel.x,
+                y: panel.height - TOUCH_TIMER_BOTTOM,
+                width: view.timer,
+                height: TOUCH_TIMER_HEIGHT,
+            },
+            if view.urgent { TOUCH_URGENT } else { TOUCH_DIM },
+            view.opacity,
+        )?;
+    }
+    Ok(())
+}
+
+const TOUCH_CONTEXT_PATH: &str = "/run/t1bridge/touch-id-context";
+/// A context older than this belongs to an earlier, finished request.
+const TOUCH_CONTEXT_MAX_AGE_S: u64 = 120;
+const TOUCH_PANEL_MARGIN: u32 = 24;
+const TOUCH_DOT_SIZE: u32 = 10;
+const TOUCH_DOT_GAP: u32 = 10;
+const TOUCH_TIMER_HEIGHT: u32 = 3;
+const TOUCH_TIMER_BOTTOM: u32 = 9;
+const TOUCH_TEXT: crate::framebuffer::Rgb = crate::framebuffer::Rgb {
+    red: 220,
+    green: 220,
+    blue: 224,
+};
+const TOUCH_DIM: crate::framebuffer::Rgb = crate::framebuffer::Rgb {
+    red: 90,
+    green: 90,
+    blue: 96,
+};
+const TOUCH_MISS: crate::framebuffer::Rgb = crate::framebuffer::Rgb {
+    red: 255,
+    green: 69,
+    blue: 58,
+};
+const TOUCH_URGENT: crate::framebuffer::Rgb = crate::framebuffer::Rgb {
+    red: 255,
+    green: 159,
+    blue: 10,
+};
+
+fn load_touch_context() -> Option<TouchIdContext> {
+    if cfg!(test) {
+        return None;
+    }
+    let bytes = std::fs::read(TOUCH_CONTEXT_PATH).ok()?;
+    if bytes.len() > 1_024 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut context = TouchIdContext {
+        timestamp: 0,
+        label: String::new(),
+        tries: 3,
+        timeout: Duration::from_secs(30),
+    };
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("ts", value)) => context.timestamp = value.parse().ok()?,
+            Some(("label", value)) => {
+                context.label = value.chars().filter(|ch| !ch.is_control()).take(200).collect();
+            }
+            Some(("tries", value)) => context.tries = value.parse::<u8>().ok()?.min(10),
+            Some(("timeout", value)) => {
+                context.timeout = Duration::from_secs(value.parse::<u64>().ok()?.clamp(1, 600));
+            }
+            _ => {}
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    (now.saturating_sub(context.timestamp) <= TOUCH_CONTEXT_MAX_AGE_S && !context.label.is_empty())
+        .then_some(context)
+}
+
+/// Launcher icons: `N.rgba` (0, 1, …) written by `t1-touchbar-apps`; none in tests.
+fn app_icon_dir() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cache")))?;
+    Some(cache.join("t1bridge/apps"))
+}
+
+fn app_icon_count() -> usize {
+    let Some(dir) = app_icon_dir() else {
+        return 0;
+    };
+    (0..usize::from(u8::MAX))
+        .take_while(|index| dir.join(format!("{index}.rgba")).is_file())
+        .count()
+}
+
+fn load_app_icons() -> Vec<AppIcon> {
+    let Some(dir) = app_icon_dir() else {
+        return Vec::new();
+    };
+    (0..app_icon_count())
+        .map_while(|index| {
+            std::fs::read(dir.join(format!("{index}.rgba")))
+                .ok()
+                .and_then(|bytes| AppIcon::parse(&bytes))
+        })
+        .collect()
+}
+
+/// Last polled MPRIS position, extrapolated at normal rate while playing.
+#[derive(Clone, Copy, Debug)]
+struct TrackClock {
+    position_ms: u64,
+    length_ms: u64,
+    at: Duration,
+}
+
+impl TrackClock {
+    fn permille(self, now: Duration, playing: bool) -> u16 {
+        let elapsed = if playing {
+            u64::try_from(now.saturating_sub(self.at).as_millis()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let position = self.position_ms.saturating_add(elapsed).min(self.length_ms);
+        u16::try_from(position * 1_000 / self.length_ms).unwrap_or(1_000)
+    }
+}
+
+fn step_level(level: Option<u8>, direction: StepDirection, step: u8) -> Option<u8> {
+    level.map(|level| match direction {
+        StepDirection::Down => level.saturating_sub(step),
+        StepDirection::Up => level.saturating_add(step).min(100),
+    })
+}
+
+/// Moves a third of the remaining distance (at least one unit) per frame.
+fn ease_level(shown: Option<u8>, target: Option<u8>) -> Option<u8> {
+    match (shown, target) {
+        (Some(shown), Some(target)) if shown != target => {
+            let distance = i16::from(target) - i16::from(shown);
+            let next = i16::from(shown) + distance / 3 + distance.signum();
+            Some(u8::try_from(next).unwrap_or(target))
+        }
+        _ => target,
     }
 }
 
@@ -1230,7 +1725,9 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::StepVolume(_)
         | StockAction::MediaPrevious
         | StockAction::MediaPlayPause
-        | StockAction::MediaNext => return None,
+        | StockAction::MediaNext
+        | StockAction::ToggleApps
+        | StockAction::LaunchApp(_) => return None,
     })
 }
 
@@ -1411,6 +1908,7 @@ mod tests {
             volume: Some(61),
             muted: true,
             display_off: false,
+            ..DesktopState::default()
         };
         session
             .set_desktop_state(state)
@@ -1454,6 +1952,7 @@ mod tests {
             volume: Some(42),
             muted: false,
             display_off: false,
+            ..DesktopState::default()
         };
         session
             .set_desktop_state(state)
@@ -1484,6 +1983,7 @@ mod tests {
             volume: Some(50),
             muted: false,
             display_off: false,
+            ..DesktopState::default()
         };
         session
             .set_desktop_state(state)
@@ -2051,7 +2551,7 @@ mod tests {
         )
         .unwrap();
         let mut interpreter = InputInterpreter::new(dimensions, stock).unwrap();
-        let held = contact(1, 13, 8);
+        let held = contact(1, 20, 8);
 
         interpreter
             .ingest_at(&input(1, false, vec![held]), None, Duration::ZERO)
