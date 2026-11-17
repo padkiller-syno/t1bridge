@@ -91,7 +91,9 @@ impl std::error::Error for BuiltinRendererError {}
 
 /// Runs the built-in renderer and reconnects forever with capped backoff.
 pub fn run_forever(provider_path: Option<&Path>) {
-    let provider = provider_path.and_then(DesktopProvider::start);
+    // T1BRIDGE_NATIVE_STATUS=0 brings back the script's `status` every second.
+    let native = std::env::var_os("T1BRIDGE_NATIVE_STATUS").is_none_or(|value| value != "0");
+    let provider = provider_path.and_then(|path| DesktopProvider::start_with(path, native));
     let mut delay = INITIAL_RECONNECT_DELAY;
     loop {
         if let Err(error) = t1_platform::diagnostics::observe(

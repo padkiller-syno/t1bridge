@@ -71,6 +71,7 @@ fn available_state() -> DesktopState {
         volume: Some(42),
         muted: false,
         display_off: false,
+        ..DesktopState::default()
     }
 }
 

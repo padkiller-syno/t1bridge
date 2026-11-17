@@ -200,13 +200,20 @@ impl DesktopProvider {
     /// Starts a worker only for a currently valid provider path.
     #[must_use]
     pub fn start(path: &Path) -> Option<Self> {
+        Self::start_with(path, false)
+    }
+
+    /// Same, with the status read in-process ([`crate::native_status`]) when
+    /// `native` is set; the script's `status` stays the fallback.
+    #[must_use]
+    pub fn start_with(path: &Path, native: bool) -> Option<Self> {
         let path = resolve_provider_path(Some(path.as_os_str()))?;
         let (state_sender, state_receiver) = mpsc::channel();
         let actions = Arc::new(ActionMailbox::default());
         let worker_actions = Arc::clone(&actions);
         thread::Builder::new()
             .name("t1-desktop-provider".into())
-            .spawn(move || provider_worker(&path, &worker_actions, &state_sender))
+            .spawn(move || provider_worker(&path, &worker_actions, &state_sender, native))
             .ok()?;
         Some(Self {
             actions,
@@ -283,10 +290,24 @@ impl Drop for DesktopProvider {
     }
 }
 
-fn provider_worker(path: &Path, actions: &ActionMailbox, states: &mpsc::Sender<DesktopState>) {
+fn provider_worker(
+    path: &Path,
+    actions: &ActionMailbox,
+    states: &mpsc::Sender<DesktopState>,
+    native: bool,
+) {
     let mut available = None;
+    // In-process status (no script spawned every second); the script's `status`
+    // remains the fallback whenever the native source has no answer.
+    let mut native = native
+        .then(crate::native_status::NativeStatus::start)
+        .flatten();
     loop {
-        let state = if let Ok(state) = query_status(path) {
+        let native_state = native.as_mut().and_then(crate::native_status::NativeStatus::status);
+        let state = if let Some(state) = native_state {
+            report_availability(&mut available, true);
+            state
+        } else if let Ok(state) = query_status(path) {
             report_availability(&mut available, true);
             state
         } else {
