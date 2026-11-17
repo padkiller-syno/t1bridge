@@ -100,7 +100,7 @@ fn blanking_cancels_held_escape_without_a_tap() {
 }
 
 #[test]
-fn blanking_cancels_timer_actions_before_another_input_frame() {
+fn held_keys_send_nothing_to_the_hardware_across_blanking() {
     let mut session = RendererSession::new(
         dimensions(),
         RequestIds { next: 2 },
@@ -117,20 +117,10 @@ fn blanking_cancels_timer_actions_before_another_input_frame() {
     session
         .advance(HOLD_REPEAT_DELAY, &connection, None)
         .unwrap();
-    let length = hardware
-        .receive(&mut packet)
-        .expect("initial brightness repeat");
-    let request = wire::decode_client(
-        &packet[..length],
-        AncillaryMetadata::default(),
-        Some(dimensions()),
-    )
-    .unwrap();
-    assert!(matches!(
-        request.message,
-        ClientMessage::StepDisplayBrightness(WireStepDirection::Down)
-    ));
-
+    assert_eq!(
+        hardware.receive(&mut packet),
+        Err(SeqPacketError::WouldBlock)
+    );
     session.set_desktop_state(off_state()).unwrap();
     session
         .advance(HOLD_REPEAT_DELAY + HOLD_REPEAT_INTERVAL, &connection, None)
@@ -139,40 +129,8 @@ fn blanking_cancels_timer_actions_before_another_input_frame() {
         hardware.receive(&mut packet),
         Err(SeqPacketError::WouldBlock)
     );
-    session.set_desktop_state(DesktopState::default()).unwrap();
-    session
-        .advance(Duration::from_secs(1), &connection, None)
-        .unwrap();
-    assert_eq!(
-        hardware.receive(&mut packet),
-        Err(SeqPacketError::WouldBlock)
-    );
     let outcome = session.observe_input(input(2, false, Vec::new())).unwrap();
     assert!(outcome.actions.is_empty());
-    session.apply_pending_desktop_state().unwrap();
-    session
-        .observe_input(input(3, false, vec![contact(2, 20, 8)]))
-        .unwrap();
-    session
-        .advance(
-            Duration::from_secs(1) + HOLD_REPEAT_DELAY,
-            &connection,
-            None,
-        )
-        .unwrap();
-    let length = hardware
-        .receive(&mut packet)
-        .expect("fresh brightness repeat");
-    let request = wire::decode_client(
-        &packet[..length],
-        AncillaryMetadata::default(),
-        Some(dimensions()),
-    )
-    .unwrap();
-    assert!(matches!(
-        request.message,
-        ClientMessage::StepDisplayBrightness(WireStepDirection::Down)
-    ));
 }
 
 #[test]

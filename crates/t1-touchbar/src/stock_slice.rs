@@ -4,7 +4,8 @@ use std::{error::Error, fmt};
 
 use crate::framebuffer::{FramebufferError, Rectangle, Rgb, Xrgb8888Frame};
 use crate::gesture::{DisplayContact, Gesture};
-use crate::stock_art::{self, AppIcon, Symbol};
+use crate::stock_art::{self, Align, AppIcon, Symbol};
+use crate::system_info::{SystemInfo, HISTORY};
 use crate::stock_labels::{self, AlphaMask};
 
 const NATIVE_WIDTH: u32 = 2_170;
@@ -103,6 +104,22 @@ const LOUD_GAUGE_FILL: Rgb = Rgb {
 };
 /// Volume above which the gauge turns orange as a hearing reminder.
 const LOUD_VOLUME_PERCENT: u8 = 80;
+/// Toggle switched off (auto brightness, effects, night light).
+const DIM_LABEL: Rgb = Rgb {
+    red: 118,
+    green: 118,
+    blue: 122,
+};
+const SLIDER_TRACK: Rgb = Rgb {
+    red: 72,
+    green: 72,
+    blue: 74,
+};
+const LOAD_HIGH: Rgb = Rgb {
+    red: 255,
+    green: 69,
+    blue: 58,
+};
 const PROGRESS_FILL: Rgb = Rgb {
     red: 48,
     green: 209,
@@ -186,6 +203,30 @@ pub struct StockLevels {
     /// Track progress in thousandths, interpolated by the renderer.
     pub progress: Option<u16>,
     pub auto_brightness: Option<bool>,
+    pub mic_muted: Option<bool>,
+    pub output: Option<AudioOutput>,
+    pub effects: Option<bool>,
+}
+
+/// Kind of the default sink, for the output key of the volume page.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioOutput {
+    #[default]
+    Speakers,
+    Headphones,
+    Bluetooth,
+    Usb,
+}
+
+/// Pages of the normal row (fn released).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Page {
+    #[default]
+    Main,
+    Volume,
+    Lights,
+    System,
+    Apps,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +244,20 @@ pub enum StockAction {
     ToggleApps,
     /// Launches the configured application at this index.
     LaunchApp(u8),
+    OpenPage(Page),
+    /// Back to the main page (close key of the volume, lights and system pages).
+    ClosePage,
+    /// Absolute levels in percent, from a slider position.
+    SetVolume(u8),
+    SetDisplayBrightness(u8),
+    SetKeyboardBacklight(u8),
+    ToggleMic,
+    CycleOutput,
+    ToggleEffects,
+    ToggleAutoBrightness,
+    ToggleNightLight,
+    /// Keyboard backlight off, or back to its previous level.
+    ToggleKeyboardLight,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -237,87 +292,108 @@ impl From<FramebufferError> for StockSliceError {
     }
 }
 
+/// One element of a page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Control {
-    DisplayDown,
-    DisplayUp,
-    KeyboardDown,
-    KeyboardUp,
+enum Item {
+    Apps,
+    Close,
+    LightsDisplay,
+    LightsKeyboard,
     MediaPrevious,
     MediaPlayPause,
     MediaNext,
+    SystemMeter,
     Mute,
-    VolumeDown,
-    VolumeUp,
+    VolumePill,
+    VolumeSlider,
+    Output,
+    Mic,
+    Effects,
+    DisplaySlider,
+    AutoBrightness,
+    NightLight,
+    KeyboardSlider,
+    KeyboardToggle,
+    CpuGraph,
+    Thermal,
+    Memory,
+    BatteryInfo,
+    Gpu,
 }
 
+/// Native position of an element; consecutive elements sharing `group` are
+/// drawn as one capsule with separators, as on the physical keyboard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct NativeControl {
-    control: Control,
+struct Slot {
+    item: Item,
     x: u32,
     width: u32,
+    group: u8,
 }
 
-const NORMAL_CONTROLS: [NativeControl; 10] = [
-    NativeControl {
-        control: Control::DisplayDown,
-        x: 194,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::DisplayUp,
-        x: 384,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::KeyboardDown,
-        x: 602,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::KeyboardUp,
-        x: 792,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::MediaPrevious,
-        x: 1_010,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::MediaPlayPause,
-        x: 1_200,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::MediaNext,
-        x: 1_390,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::Mute,
-        x: 1_608,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::VolumeDown,
-        x: 1_798,
-        width: 182,
-    },
-    NativeControl {
-        control: Control::VolumeUp,
-        x: 1_988,
-        width: 182,
-    },
+const fn slot(item: Item, x: u32, width: u32, group: u8) -> Slot {
+    Slot {
+        item,
+        x,
+        width,
+        group,
+    }
+}
+
+/// Escape, applications, lights, media, system meter, mute and volume.
+const MAIN_PAGE: [Slot; 9] = [
+    slot(Item::Apps, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::LightsDisplay, 278, 140, 1),
+    slot(Item::LightsKeyboard, 426, 140, 1),
+    slot(Item::MediaPrevious, 582, 152, 2),
+    slot(Item::MediaPlayPause, 742, 152, 2),
+    slot(Item::MediaNext, 902, 152, 2),
+    slot(Item::SystemMeter, 1_070, 456, 3),
+    slot(Item::Mute, 1_542, 140, 4),
+    slot(Item::VolumePill, 1_690, 480, 4),
 ];
 
-/// Index ranges of `NORMAL_CONTROLS` drawn together as one capsule.
-const CONTROL_GROUPS: [(usize, usize); 4] = [(0, 2), (2, 4), (4, 7), (7, 10)];
+const VOLUME_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::Mute, 278, 140, 1),
+    slot(Item::VolumeSlider, 434, 996, 2),
+    slot(Item::Output, 1_446, 260, 3),
+    slot(Item::Mic, 1_714, 220, 3),
+    slot(Item::Effects, 1_942, 228, 3),
+];
+
+const LIGHTS_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::DisplaySlider, 278, 720, 1),
+    slot(Item::AutoBrightness, 1_014, 136, 2),
+    slot(Item::NightLight, 1_158, 136, 2),
+    slot(Item::KeyboardSlider, 1_310, 664, 3),
+    slot(Item::KeyboardToggle, 1_990, 180, 4),
+];
+
+const SYSTEM_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::CpuGraph, 278, 808, 1),
+    slot(Item::Thermal, 1_102, 300, 2),
+    slot(Item::Memory, 1_418, 240, 3),
+    slot(Item::BatteryInfo, 1_674, 290, 4),
+    slot(Item::Gpu, 1_980, 190, 5),
+];
+
+/// Width kept for the icon at the left of sliders, the meter and labelled keys.
+const ICON_ZONE: u32 = 64;
+/// Width kept for the value at the right of sliders and meters.
+const VALUE_ZONE: u32 = 86;
+const SLIDER_TRACK_HEIGHT: u32 = 6;
+/// Room for « 12,5 % · 54° » at the right of the main-page meter.
+const METER_TEXT_ZONE: u32 = 170;
+const SLIDER_KNOB: u32 = 24;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LaidOutControl {
-    control: Control,
+struct LaidOutItem {
+    item: Item,
     bounds: Rectangle,
+    group: u8,
 }
 
 /// Pure fixed-geometry layout and hit testing for the maintained default.
@@ -327,7 +403,7 @@ pub struct StockBar {
     height: u32,
     capabilities: StockCapabilities,
     app_count: u8,
-    apps_open: bool,
+    page: Page,
 }
 
 impl StockBar {
@@ -347,7 +423,7 @@ impl StockBar {
                 height,
                 capabilities,
                 app_count: 0,
-                apps_open: false,
+                page: Page::Main,
             })
         }
     }
@@ -355,16 +431,36 @@ impl StockBar {
     /// Same bar with `count` launcher entries; the page opens only with entries.
     #[must_use]
     pub const fn with_apps(self, count: u8, open: bool) -> Self {
+        let page = match (open && count > 0, self.page) {
+            (true, _) => Page::Apps,
+            (false, Page::Apps) => Page::Main,
+            (false, page) => page,
+        };
         Self {
             app_count: count,
-            apps_open: open && count > 0,
+            page,
             ..self
         }
     }
 
+    /// Same bar showing `page` (the launcher page needs entries).
+    #[must_use]
+    pub const fn with_page(self, page: Page) -> Self {
+        let page = match page {
+            Page::Apps if self.app_count == 0 => Page::Main,
+            page => page,
+        };
+        Self { page, ..self }
+    }
+
     #[must_use]
     pub const fn apps_open(self) -> bool {
-        self.apps_open
+        matches!(self.page, Page::Apps)
+    }
+
+    #[must_use]
+    pub const fn page(self) -> Page {
+        self.page
     }
 
     #[must_use]
@@ -408,6 +504,23 @@ impl StockBar {
         pressed: Option<StockAction>,
         apps: &[AppIcon],
     ) -> Result<(), StockSliceError> {
+        self.render_page(frame, fn_held, levels, pressed, apps, &SystemInfo::default())
+    }
+
+    /// Draws the surface with launcher icons and system readings.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a changed frame geometry or an internally invalid draw.
+    pub fn render_page(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        fn_held: bool,
+        levels: StockLevels,
+        pressed: Option<StockAction>,
+        apps: &[AppIcon],
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
         if frame.width() != self.width || frame.height() != self.height {
             return Err(StockSliceError::FrameGeometryMismatch);
         }
@@ -415,7 +528,7 @@ impl StockBar {
         if fn_held {
             self.render_function_row(frame, pressed)
         } else {
-            self.render_normal_row(frame, levels, pressed, apps)
+            self.render_normal_row(frame, levels, pressed, apps, system)
         }
     }
 
@@ -457,7 +570,7 @@ impl StockBar {
         if contains(self.escape_bounds(), x, y) {
             return Some(StockAction::Escape);
         }
-        if self.apps_open {
+        if self.apps_open() {
             if contains(self.apps_close_bounds(), x, y) {
                 return Some(StockAction::ToggleApps);
             }
@@ -465,10 +578,86 @@ impl StockBar {
                 .find(|index| contains(self.app_slot(*index), x, y))
                 .map(StockAction::LaunchApp);
         }
-        self.normal_controls()
+        let item = self
+            .page_items()
             .into_iter()
-            .find(|item| self.control_available(item.control) && contains(item.bounds, x, y))
-            .map(|item| control_action(item.control))
+            .find(|item| contains(item.bounds, x, y))?;
+        self.item_action(item, x)
+    }
+
+    /// Slider value under a dragging contact, for the controls that follow the
+    /// finger (sliders, and the volume key of the main page).
+    #[must_use]
+    pub fn drag_action_at(self, contact: DisplayContact, fn_held: bool) -> Option<StockAction> {
+        if fn_held || self.apps_open() || contact.x() >= f64::from(self.width) {
+            return None;
+        }
+        let x = display_coordinate(contact.x());
+        let item = self
+            .page_items()
+            .into_iter()
+            .find(|item| x >= item.bounds.x && x < item.bounds.x + item.bounds.width)?;
+        match item.item {
+            Item::VolumePill => self.item_available(Item::VolumePill).then(|| {
+                StockAction::SetVolume(self.slider_value(item.bounds, x))
+            }),
+            Item::VolumeSlider | Item::DisplaySlider | Item::KeyboardSlider => {
+                self.item_action(item, x)
+            }
+            _ => None,
+        }
+    }
+
+    fn item_action(self, item: LaidOutItem, x: u32) -> Option<StockAction> {
+        if !self.item_available(item.item) {
+            return None;
+        }
+        Some(match item.item {
+            Item::Apps => StockAction::ToggleApps,
+            Item::Close => StockAction::ClosePage,
+            Item::LightsDisplay | Item::LightsKeyboard => StockAction::OpenPage(Page::Lights),
+            Item::MediaPrevious => StockAction::MediaPrevious,
+            Item::MediaPlayPause => StockAction::MediaPlayPause,
+            Item::MediaNext => StockAction::MediaNext,
+            Item::SystemMeter => StockAction::OpenPage(Page::System),
+            Item::Mute => StockAction::ToggleMute,
+            Item::VolumePill => StockAction::OpenPage(Page::Volume),
+            Item::VolumeSlider => StockAction::SetVolume(self.slider_value(item.bounds, x)),
+            Item::Output => StockAction::CycleOutput,
+            Item::Mic => StockAction::ToggleMic,
+            Item::Effects => StockAction::ToggleEffects,
+            Item::DisplaySlider => {
+                StockAction::SetDisplayBrightness(self.slider_value(item.bounds, x))
+            }
+            Item::AutoBrightness => StockAction::ToggleAutoBrightness,
+            Item::NightLight => StockAction::ToggleNightLight,
+            Item::KeyboardSlider => {
+                StockAction::SetKeyboardBacklight(self.slider_value(item.bounds, x))
+            }
+            Item::KeyboardToggle => StockAction::ToggleKeyboardLight,
+            Item::CpuGraph | Item::Thermal | Item::Memory | Item::BatteryInfo | Item::Gpu => {
+                return None;
+            }
+        })
+    }
+
+    /// Track of a slider (or of the volume key): between the icon and the value.
+    fn slider_track(self, bounds: Rectangle) -> Rectangle {
+        let left = self.scaled_x(ICON_ZONE);
+        let right = self.scaled_x(VALUE_ZONE);
+        Rectangle {
+            x: bounds.x + left,
+            width: bounds.width.saturating_sub(left + right).max(1),
+            ..bounds
+        }
+    }
+
+    /// Percentage at `x`, clamped to the track ends so the extremes are easy to hit.
+    fn slider_value(self, bounds: Rectangle, x: u32) -> u8 {
+        let track = self.slider_track(bounds);
+        let offset = x.saturating_sub(track.x).min(track.width);
+        u8::try_from((u64::from(offset) * 100 + u64::from(track.width) / 2) / u64::from(track.width))
+            .unwrap_or(100)
     }
 
     fn render_normal_row(
@@ -477,6 +666,7 @@ impl StockBar {
         levels: StockLevels,
         pressed: Option<StockAction>,
         apps: &[AppIcon],
+        system: &SystemInfo,
     ) -> Result<(), StockSliceError> {
         self.draw_plate(
             frame,
@@ -486,22 +676,22 @@ impl StockBar {
             pressed,
         )?;
         stock_art::draw_label(frame, self.escape_bounds(), stock_labels::ESC, LABEL)?;
-        if self.apps_open {
+        if self.apps_open() {
             let key = self.apps_close_bounds();
             self.draw_plate(frame, key, CAPSULE_RADIUS, StockAction::ToggleApps, pressed)?;
             stock_art::draw_symbol(frame, key, Symbol::Close, LABEL)?;
             return self.render_apps(frame, pressed, apps);
         }
-        let controls = self.normal_controls();
-        for (first, end) in CONTROL_GROUPS {
-            let members: Vec<LaidOutControl> = controls[first..end]
+        let items = self.page_items();
+        let mut start = 0;
+        while start < items.len() {
+            let group = items[start].group;
+            let end = items[start..]
                 .iter()
-                .copied()
-                .filter(|item| self.control_visible(item.control))
-                .collect();
-            let (Some(head), Some(tail)) = (members.first(), members.last()) else {
-                continue;
-            };
+                .position(|item| item.group != group)
+                .map_or(items.len(), |offset| start + offset);
+            let members = &items[start..end];
+            let (head, tail) = (members[0], members[members.len() - 1]);
             let capsule = Rectangle {
                 width: tail.bounds.x + tail.bounds.width - head.bounds.x,
                 ..head.bounds
@@ -517,43 +707,390 @@ impl StockBar {
                 if index > 0 {
                     self.draw_separator(frame, item.bounds)?;
                 }
-                let action = control_action(item.control);
-                let playing =
-                    item.control == Control::MediaPlayPause && matches!(levels.playing, Some(true));
-                let highlight = match (pressed == Some(action), playing) {
-                    (true, false) => Some((PRESSED_TOP, PRESSED_BOTTOM)),
-                    (true, true) => Some((PLAYING_PRESSED_TOP, PLAYING_PRESSED_BOTTOM)),
-                    (false, true) => Some((PLAYING_TOP, PLAYING_BOTTOM)),
-                    (false, false) => None,
-                };
-                if let Some((top, bottom)) = highlight {
-                    let inset = self.scaled_y(PRESSED_INSET);
-                    stock_art::draw_gradient_plate(
-                        frame,
-                        Rectangle {
-                            x: item.bounds.x + inset,
-                            y: item.bounds.y + inset,
-                            width: item.bounds.width.saturating_sub(2 * inset).max(1),
-                            height: item.bounds.height.saturating_sub(2 * inset).max(1),
-                        },
-                        self.scaled_y(CAPSULE_RADIUS - PRESSED_INSET).max(1),
-                        top,
-                        bottom,
-                    )?;
+                self.draw_highlight(frame, *item, levels, pressed)?;
+                self.draw_item(frame, *item, levels, system)?;
+            }
+            if head.item == Item::MediaPrevious
+                && let Some(progress) = levels.progress
+            {
+                self.draw_gauge(frame, capsule, progress, PROGRESS_FILL)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Pressed (or playing) shading of a key.
+    fn draw_highlight(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        item: LaidOutItem,
+        levels: StockLevels,
+        pressed: Option<StockAction>,
+    ) -> Result<(), StockSliceError> {
+        let is_pressed = !is_slider(item.item)
+            && pressed.is_some()
+            && pressed == self.item_action(item, item.bounds.x);
+        let playing = item.item == Item::MediaPlayPause && matches!(levels.playing, Some(true));
+        let (top, bottom) = match (is_pressed, playing) {
+            (true, false) => (PRESSED_TOP, PRESSED_BOTTOM),
+            (true, true) => (PLAYING_PRESSED_TOP, PLAYING_PRESSED_BOTTOM),
+            (false, true) => (PLAYING_TOP, PLAYING_BOTTOM),
+            (false, false) => return Ok(()),
+        };
+        let inset = self.scaled_y(PRESSED_INSET);
+        stock_art::draw_gradient_plate(
+            frame,
+            Rectangle {
+                x: item.bounds.x + inset,
+                y: item.bounds.y + inset,
+                width: item.bounds.width.saturating_sub(2 * inset).max(1),
+                height: item.bounds.height.saturating_sub(2 * inset).max(1),
+            },
+            self.scaled_y(CAPSULE_RADIUS - PRESSED_INSET).max(1),
+            top,
+            bottom,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_item(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        item: LaidOutItem,
+        levels: StockLevels,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let bounds = item.bounds;
+        let icon_zone = Rectangle {
+            width: self.scaled_x(ICON_ZONE).min(bounds.width),
+            ..bounds
+        };
+        let value_zone = Rectangle {
+            x: bounds.x + bounds.width.saturating_sub(self.scaled_x(VALUE_ZONE)),
+            width: self.scaled_x(VALUE_ZONE).min(bounds.width).saturating_sub(self.scaled_x(14)),
+            ..bounds
+        };
+        let volume_color = if levels.muted {
+            MUTED_LABEL
+        } else if levels.external_output {
+            EXTERNAL_OUTPUT_LABEL
+        } else {
+            LABEL
+        };
+        let volume_fill = match levels.volume {
+            _ if levels.muted => MUTED_LABEL,
+            Some(volume) if volume > LOUD_VOLUME_PERCENT => LOUD_GAUGE_FILL,
+            _ => GAUGE_FILL,
+        };
+        match item.item {
+            Item::Apps => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
+            Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
+            Item::LightsDisplay => {
+                let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { LABEL };
+                stock_art::draw_symbol(frame, bounds, Symbol::DisplayUp, color)?;
+                if let Some(level) = levels.display_brightness {
+                    let track = self.draw_gauge(frame, bounds, u16::from(level) * 10, GAUGE_FILL)?;
+                    if levels.auto_brightness == Some(false) {
+                        self.draw_manual_dot(frame, track)?;
+                    }
                 }
-                stock_art::draw_symbol(
+            }
+            Item::LightsKeyboard => {
+                let off = matches!(levels.keyboard_backlight, Some(0));
+                let color = if off { BACKLIGHT_OFF_LABEL } else { LABEL };
+                stock_art::draw_symbol(frame, bounds, Symbol::KeyboardUp, color)?;
+                if let Some(level) = levels.keyboard_backlight {
+                    self.draw_gauge(frame, bounds, u16::from(level) * 10, GAUGE_FILL)?;
+                }
+            }
+            Item::MediaPrevious => stock_art::draw_symbol(frame, bounds, Symbol::Previous, LABEL)?,
+            Item::MediaPlayPause => {
+                let symbol = match levels.playing {
+                    Some(true) => Symbol::Pause,
+                    Some(false) => Symbol::Play,
+                    None => Symbol::PlayPause,
+                };
+                stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
+            }
+            Item::MediaNext => stock_art::draw_symbol(frame, bounds, Symbol::Next, LABEL)?,
+            Item::SystemMeter => {
+                stock_art::draw_symbol(frame, icon_zone, Symbol::Cpu, LABEL)?;
+                let text_width = self.scaled_x(METER_TEXT_ZONE);
+                let graph = Rectangle {
+                    x: bounds.x + icon_zone.width,
+                    width: bounds
+                        .width
+                        .saturating_sub(icon_zone.width + text_width)
+                        .max(1),
+                    ..bounds
+                };
+                self.draw_history(frame, graph, system, 2)?;
+                let text = match (system.cpu(), system.temperature_c) {
+                    (Some(cpu), Some(celsius)) => format!("{} · {celsius}°", cpu_text(cpu)),
+                    (Some(cpu), None) => cpu_text(cpu),
+                    (None, Some(celsius)) => format!("{celsius}°"),
+                    (None, None) => "–".to_owned(),
+                };
+                let zone = Rectangle {
+                    x: bounds.x + bounds.width.saturating_sub(text_width),
+                    width: text_width.saturating_sub(self.scaled_x(14)),
+                    ..bounds
+                };
+                stock_art::draw_text(frame, zone, &text, LABEL, Align::Right)?;
+            }
+            Item::Mute => {
+                let color = if levels.muted { MUTED_LABEL } else { volume_color };
+                stock_art::draw_symbol(frame, bounds, Symbol::Mute, color)?;
+            }
+            Item::VolumePill => {
+                stock_art::draw_symbol(frame, icon_zone, Symbol::VolumeUp, volume_color)?;
+                if let Some(volume) = levels.volume {
+                    self.draw_gauge(frame, bounds, u16::from(volume) * 10, volume_fill)?;
+                }
+                stock_art::draw_text(frame, value_zone, &percent_text(levels.volume), LABEL, Align::Right)?;
+            }
+            Item::VolumeSlider => {
+                stock_art::draw_symbol(frame, icon_zone, Symbol::VolumeUp, volume_color)?;
+                self.draw_slider(frame, bounds, levels.volume, volume_fill)?;
+                stock_art::draw_text(frame, value_zone, &percent_text(levels.volume), LABEL, Align::Right)?;
+            }
+            Item::Output => {
+                let (symbol, label) = match levels.output.unwrap_or_default() {
+                    AudioOutput::Speakers => (Symbol::Speakers, "Haut-parleurs"),
+                    AudioOutput::Headphones => (Symbol::Headphones, "Casque"),
+                    AudioOutput::Bluetooth => (Symbol::Bluetooth, "Bluetooth"),
+                    AudioOutput::Usb => (Symbol::Headphones, "USB"),
+                };
+                self.draw_icon_and_label(frame, bounds, symbol, label, LABEL)?;
+            }
+            Item::Mic => {
+                let (symbol, color) = match levels.mic_muted {
+                    Some(true) => (Symbol::MicOff, MUTED_LABEL),
+                    _ => (Symbol::Mic, LABEL),
+                };
+                self.draw_icon_and_label(frame, bounds, symbol, "Micro", color)?;
+            }
+            Item::Effects => {
+                let color = match levels.effects {
+                    Some(true) => PROGRESS_FILL,
+                    Some(false) => DIM_LABEL,
+                    None => LABEL,
+                };
+                self.draw_icon_and_label(frame, bounds, Symbol::Effects, "Effets", color)?;
+            }
+            Item::DisplaySlider => {
+                let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { LABEL };
+                stock_art::draw_symbol(frame, icon_zone, Symbol::DisplayUp, color)?;
+                self.draw_slider(frame, bounds, levels.display_brightness, GAUGE_FILL)?;
+                stock_art::draw_text(
                     frame,
-                    item.bounds,
-                    symbol_for(item.control, levels),
-                    label_color(item.control, levels),
+                    value_zone,
+                    &percent_text(levels.display_brightness),
+                    LABEL,
+                    Align::Right,
                 )?;
             }
-            if let Some((permille, fill)) = group_gauge(head.control, levels) {
-                let track = self.draw_gauge(frame, capsule, permille, fill)?;
-                if head.control == Control::DisplayDown && levels.auto_brightness == Some(false) {
-                    self.draw_manual_dot(frame, track)?;
-                }
+            Item::AutoBrightness => {
+                let color = if levels.auto_brightness == Some(false) { DIM_LABEL } else { LABEL };
+                stock_art::draw_text(frame, bounds, "auto", color, Align::Center)?;
             }
+            Item::NightLight => {
+                let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { DIM_LABEL };
+                stock_art::draw_symbol(frame, bounds, Symbol::Night, color)?;
+            }
+            Item::KeyboardSlider => {
+                stock_art::draw_symbol(frame, icon_zone, Symbol::KeyboardUp, LABEL)?;
+                self.draw_slider(frame, bounds, levels.keyboard_backlight, GAUGE_FILL)?;
+                stock_art::draw_text(
+                    frame,
+                    value_zone,
+                    &percent_text(levels.keyboard_backlight),
+                    LABEL,
+                    Align::Right,
+                )?;
+            }
+            Item::KeyboardToggle => {
+                let off = matches!(levels.keyboard_backlight, Some(0));
+                let color = if off { BACKLIGHT_OFF_LABEL } else { LABEL };
+                stock_art::draw_symbol(frame, bounds, Symbol::Keyboard, color)?;
+            }
+            Item::CpuGraph => {
+                stock_art::draw_symbol(frame, icon_zone, Symbol::Cpu, LABEL)?;
+                self.draw_history(frame, self.slider_track(bounds), system, 3)?;
+                let text = system.cpu().map_or_else(|| "–".to_owned(), cpu_text);
+                stock_art::draw_text(frame, value_zone, &text, LABEL, Align::Right)?;
+            }
+            Item::Thermal => {
+                let text = match (system.temperature_c, system.fan_rpm) {
+                    (Some(celsius), Some(rpm)) => format!("{celsius}° · {rpm} tr/min"),
+                    (Some(celsius), None) => format!("{celsius}°"),
+                    (None, Some(rpm)) => format!("{rpm} tr/min"),
+                    (None, None) => "–".to_owned(),
+                };
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::Memory => {
+                let text = system.memory_mib.map_or_else(
+                    || "RAM –".to_owned(),
+                    |(used, total)| format!("RAM {} / {} Go", gigabytes(used), gigabytes(total)),
+                );
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::BatteryInfo => {
+                let (text, color) = system.battery.map_or_else(
+                    || ("–".to_owned(), LABEL),
+                    |battery| {
+                        let color = if battery.charging {
+                            PROGRESS_FILL
+                        } else if battery.on_battery && battery.percent < 20 {
+                            LOAD_HIGH
+                        } else {
+                            LABEL
+                        };
+                        (
+                            format!("{} % · {} W", battery.percent, tenths(battery.deciwatts)),
+                            color,
+                        )
+                    },
+                );
+                self.draw_icon_and_label(frame, bounds, Symbol::Battery, &text, color)?;
+            }
+            Item::Gpu => {
+                let level = system.gpu_level.as_deref().unwrap_or("–");
+                let text = system.gpu_deciwatts.map_or_else(
+                    || format!("GPU {level}"),
+                    |deciwatts| format!("{level} · {} W", tenths(deciwatts)),
+                );
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Icon then text, centred together in `bounds`.
+    fn draw_icon_and_label(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        symbol: Symbol,
+        text: &str,
+        color: Rgb,
+    ) -> Result<(), StockSliceError> {
+        let icon = self.scaled_x(44).min(bounds.width);
+        let (text_width, _) = stock_art::text_mask(text, bounds.width.saturating_sub(icon));
+        let total = icon + text_width;
+        let left = bounds.x + bounds.width.saturating_sub(total) / 2;
+        stock_art::draw_symbol(
+            frame,
+            Rectangle {
+                x: left,
+                width: icon,
+                ..bounds
+            },
+            symbol,
+            color,
+        )?;
+        stock_art::draw_text(
+            frame,
+            Rectangle {
+                x: left + icon,
+                width: text_width.max(1),
+                ..bounds
+            },
+            text,
+            color,
+            Align::Left,
+        )?;
+        Ok(())
+    }
+
+    /// Slider: track, filled part and a round knob at the level.
+    fn draw_slider(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        level: Option<u8>,
+        fill: Rgb,
+    ) -> Result<(), StockSliceError> {
+        let area = self.slider_track(bounds);
+        let height = self.scaled_y(SLIDER_TRACK_HEIGHT).max(2);
+        let track = Rectangle {
+            y: bounds.y + (bounds.height - height) / 2,
+            height,
+            ..area
+        };
+        stock_art::draw_gradient_plate(frame, track, height / 2, SLIDER_TRACK, SLIDER_TRACK)?;
+        let Some(level) = level else {
+            return Ok(());
+        };
+        let filled = track.width * u32::from(level.min(100)) / 100;
+        if filled > 0 {
+            stock_art::draw_gradient_plate(
+                frame,
+                Rectangle {
+                    width: filled.max(height),
+                    ..track
+                },
+                height / 2,
+                fill,
+                fill,
+            )?;
+        }
+        let knob = self.scaled_y(SLIDER_KNOB).max(4);
+        let centre = track.x + filled;
+        stock_art::draw_gradient_plate(
+            frame,
+            Rectangle {
+                x: centre.saturating_sub(knob / 2).max(bounds.x),
+                y: bounds.y + (bounds.height - knob) / 2,
+                width: knob,
+                height: knob,
+            },
+            knob / 2,
+            LABEL,
+            LABEL,
+        )?;
+        Ok(())
+    }
+
+    /// CPU history as bars, newest on the right, coloured by load, on a square-root
+    /// scale so that light loads stay readable.
+    fn draw_history(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        area: Rectangle,
+        system: &SystemInfo,
+        gap: u32,
+    ) -> Result<(), StockSliceError> {
+        let top = self.scaled_y(12);
+        let height = self.scaled_y(36).max(1);
+        let slot = (area.width / u32::try_from(HISTORY).unwrap_or(1)).max(1);
+        let bar = slot.saturating_sub(gap).max(1);
+        let right = area.x + area.width;
+        for (age, load) in system.cpu_history.iter().rev().enumerate() {
+            let offset = slot * (u32::try_from(age).unwrap_or(u32::MAX) + 1);
+            if offset > area.width {
+                break;
+            }
+            // square-root scale: 1 % → 10 % of the height, 5 % → 22 %, 25 % → 50 %
+            let level = u32::from((*load).min(1_000)) * 1_000;
+            let bar_height = (height * level.isqrt() / 1_000).max(2);
+            let color = match *load {
+                0..=599 => PROGRESS_FILL,
+                600..=849 => LOUD_GAUGE_FILL,
+                _ => LOAD_HIGH,
+            };
+            frame.fill_rectangle(
+                Rectangle {
+                    x: right - offset,
+                    y: area.y + top + height - bar_height,
+                    width: bar,
+                    height: bar_height,
+                },
+                color,
+            )?;
         }
         Ok(())
     }
@@ -687,7 +1224,7 @@ impl StockBar {
             let action = self.function_action(slot).ok_or(StockSliceError::InvalidGeometry)?;
             self.draw_plate(frame, bounds, CAPSULE_RADIUS, action, pressed)?;
             if action == StockAction::ToggleApps {
-                let symbol = if self.apps_open { Symbol::Close } else { Symbol::Apps };
+                let symbol = if self.apps_open() { Symbol::Close } else { Symbol::Apps };
                 stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
             } else {
                 stock_art::draw_label(frame, bounds, function_label(action)?, LABEL)?;
@@ -793,43 +1330,64 @@ impl StockBar {
         }
     }
 
-    fn normal_controls(self) -> Vec<LaidOutControl> {
-        NORMAL_CONTROLS
-            .into_iter()
-            .map(|item| LaidOutControl {
-                control: item.control,
+    fn page_items(self) -> Vec<LaidOutItem> {
+        let slots: &[Slot] = match self.page {
+            Page::Main | Page::Apps => &MAIN_PAGE,
+            Page::Volume => &VOLUME_PAGE,
+            Page::Lights => &LIGHTS_PAGE,
+            Page::System => &SYSTEM_PAGE,
+        };
+        slots
+            .iter()
+            .filter(|slot| self.item_visible(slot.item))
+            .map(|slot| LaidOutItem {
+                item: slot.item,
                 bounds: Rectangle {
-                    x: self.scaled_x(item.x),
+                    x: self.scaled_x(slot.x),
                     y: self.scaled_y(PLATE_Y),
-                    width: self.scaled_x(item.width).max(1),
+                    width: self.scaled_x(slot.width).max(1),
                     height: self.scaled_y(PLATE_HEIGHT).max(1),
                 },
+                group: slot.group,
             })
             .collect()
     }
 
-    const fn control_available(self, control: Control) -> bool {
-        match control {
-            Control::DisplayDown | Control::DisplayUp => self
-                .capabilities
-                .contains(StockCapabilities::DISPLAY_BRIGHTNESS),
-            Control::KeyboardDown | Control::KeyboardUp => self
+    const fn item_available(self, item: Item) -> bool {
+        match item {
+            Item::LightsDisplay | Item::DisplaySlider | Item::AutoBrightness | Item::NightLight => {
+                self.capabilities.contains(StockCapabilities::DISPLAY_BRIGHTNESS)
+            }
+            Item::LightsKeyboard | Item::KeyboardSlider | Item::KeyboardToggle => self
                 .capabilities
                 .contains(StockCapabilities::KEYBOARD_BACKLIGHT),
-            Control::MediaPrevious | Control::MediaPlayPause | Control::MediaNext => {
+            Item::MediaPrevious | Item::MediaPlayPause | Item::MediaNext => {
                 self.capabilities.contains(StockCapabilities::MEDIA)
             }
-            Control::Mute | Control::VolumeDown | Control::VolumeUp => {
-                self.capabilities.contains(StockCapabilities::AUDIO)
-            }
+            Item::Mute
+            | Item::VolumePill
+            | Item::VolumeSlider
+            | Item::Output
+            | Item::Mic
+            | Item::Effects => self.capabilities.contains(StockCapabilities::AUDIO),
+            Item::Apps => self.app_count > 0,
+            Item::Close
+            | Item::SystemMeter
+            | Item::CpuGraph
+            | Item::Thermal
+            | Item::Memory
+            | Item::BatteryInfo
+            | Item::Gpu => true,
         }
     }
 
-    const fn control_visible(self, control: Control) -> bool {
+    /// Media keys keep their place (inactive) without a player; the launcher
+    /// key needs entries; everything else shows when it can act.
+    const fn item_visible(self, item: Item) -> bool {
         matches!(
-            control,
-            Control::MediaPrevious | Control::MediaPlayPause | Control::MediaNext
-        ) || self.control_available(control)
+            item,
+            Item::MediaPrevious | Item::MediaPlayPause | Item::MediaNext
+        ) || self.item_available(item)
     }
 
     fn active_right(self) -> u32 {
@@ -870,83 +1428,34 @@ fn contains(bounds: Rectangle, x: u32, y: u32) -> bool {
         && y < bounds.y.saturating_add(bounds.height)
 }
 
-const fn control_action(control: Control) -> StockAction {
-    match control {
-        Control::DisplayDown => StockAction::StepDisplayBrightness(StepDirection::Down),
-        Control::DisplayUp => StockAction::StepDisplayBrightness(StepDirection::Up),
-        Control::KeyboardDown => StockAction::StepKeyboardBacklight(StepDirection::Down),
-        Control::KeyboardUp => StockAction::StepKeyboardBacklight(StepDirection::Up),
-        Control::MediaPrevious => StockAction::MediaPrevious,
-        Control::MediaPlayPause => StockAction::MediaPlayPause,
-        Control::MediaNext => StockAction::MediaNext,
-        Control::Mute => StockAction::ToggleMute,
-        Control::VolumeDown => StockAction::StepVolume(StepDirection::Down),
-        Control::VolumeUp => StockAction::StepVolume(StepDirection::Up),
+const fn is_slider(item: Item) -> bool {
+    matches!(
+        item,
+        Item::VolumeSlider | Item::DisplaySlider | Item::KeyboardSlider
+    )
+}
+
+/// CPU load from tenths of a percent: one decimal below 10 % (« 0,5 % »), whole above.
+fn cpu_text(tenths: u16) -> String {
+    if tenths < 100 {
+        format!("{},{} %", tenths / 10, tenths % 10)
+    } else {
+        format!("{} %", (tenths + 5) / 10)
     }
 }
 
-/// Play/pause shows the action a tap will perform once MPRIS state is known.
-const fn symbol_for(control: Control, levels: StockLevels) -> Symbol {
-    match (control, levels.playing) {
-        (Control::MediaPlayPause, Some(true)) => Symbol::Pause,
-        (Control::MediaPlayPause, Some(false)) => Symbol::Play,
-        _ => control_symbol(control),
-    }
+fn percent_text(value: Option<u8>) -> String {
+    value.map_or_else(|| "–".to_owned(), |value| format!("{value} %"))
 }
 
-const fn label_color(control: Control, levels: StockLevels) -> Rgb {
-    match control {
-        Control::Mute if levels.muted => MUTED_LABEL,
-        Control::Mute | Control::VolumeDown | Control::VolumeUp if levels.external_output => {
-            EXTERNAL_OUTPUT_LABEL
-        }
-        Control::DisplayDown | Control::DisplayUp if levels.night_light => NIGHT_LIGHT_LABEL,
-        Control::KeyboardDown | Control::KeyboardUp
-            if matches!(levels.keyboard_backlight, Some(0)) =>
-        {
-            BACKLIGHT_OFF_LABEL
-        }
-        _ => LABEL,
-    }
+/// Tenths as a French decimal: 193 → "19,3".
+fn tenths(value: u32) -> String {
+    format!("{},{}", value / 10, value % 10)
 }
 
-/// Gauge level and fill for the capsule that starts with `head`, if any.
-const fn group_gauge(head: Control, levels: StockLevels) -> Option<(u16, Rgb)> {
-    if let (Control::MediaPrevious, Some(progress)) = (head, levels.progress) {
-        return Some((progress, PROGRESS_FILL));
-    }
-    let (level, fill) = match head {
-        Control::DisplayDown => (levels.display_brightness, GAUGE_FILL),
-        Control::KeyboardDown => (levels.keyboard_backlight, GAUGE_FILL),
-        Control::Mute => (
-            levels.volume,
-            match levels.volume {
-                _ if levels.muted => MUTED_LABEL,
-                Some(volume) if volume > LOUD_VOLUME_PERCENT => LOUD_GAUGE_FILL,
-                _ => GAUGE_FILL,
-            },
-        ),
-        _ => (None, GAUGE_FILL),
-    };
-    match level {
-        Some(level) => Some((level as u16 * 10, fill)),
-        None => None,
-    }
-}
-
-const fn control_symbol(control: Control) -> Symbol {
-    match control {
-        Control::DisplayDown => Symbol::DisplayDown,
-        Control::DisplayUp => Symbol::DisplayUp,
-        Control::KeyboardDown => Symbol::KeyboardDown,
-        Control::KeyboardUp => Symbol::KeyboardUp,
-        Control::MediaPrevious => Symbol::Previous,
-        Control::MediaPlayPause => Symbol::PlayPause,
-        Control::MediaNext => Symbol::Next,
-        Control::Mute => Symbol::Mute,
-        Control::VolumeDown => Symbol::VolumeDown,
-        Control::VolumeUp => Symbol::VolumeUp,
-    }
+/// MiB as gigabytes with one decimal, French style.
+fn gigabytes(mib: u32) -> String {
+    tenths((mib * 10 + 512) / 1_024)
 }
 
 const fn function_action(slot: u32) -> Option<StockAction> {
@@ -1062,22 +1571,169 @@ mod tests {
         );
     }
 
+    fn at(x: u32) -> DisplayContact {
+        DisplayContact::new(1, f64::from(x), 30.0).unwrap()
+    }
+
     #[test]
-    fn normal_row_uses_fixed_grouped_controls() {
-        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
-        assert_eq!(bar.escape_bounds().x, 0);
-        let items = bar.normal_controls();
-        assert_eq!(items.len(), 10);
-        assert_eq!(items[0].bounds.x, 194);
-        assert_eq!(items[9].bounds.x + items[9].bounds.width, NATIVE_WIDTH);
-        for item in items {
-            let action = bar.action_at(
-                DisplayContact::new(1, f64::from(item.bounds.x + item.bounds.width / 2), 30.0)
-                    .unwrap(),
-                false,
-            );
-            assert_eq!(action, Some(control_action(item.control)));
+    fn every_page_fits_the_display_without_overlap() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
+            .unwrap()
+            .with_apps(3, false);
+        for page in [Page::Main, Page::Volume, Page::Lights, Page::System] {
+            let items = bar.with_page(page).page_items();
+            assert!(!items.is_empty());
+            let mut right = bar.escape_right();
+            for item in &items {
+                assert!(item.bounds.x >= right, "{page:?} {:?} overlaps", item.item);
+                right = item.bounds.x + item.bounds.width;
+            }
+            assert_eq!(right, NATIVE_WIDTH, "{page:?} must reach the right edge");
         }
+    }
+
+    #[test]
+    fn main_page_keys_open_pages_and_act() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
+            .unwrap()
+            .with_apps(3, false);
+        let expected = [
+            (Item::Apps, Some(StockAction::ToggleApps)),
+            (Item::LightsDisplay, Some(StockAction::OpenPage(Page::Lights))),
+            (Item::LightsKeyboard, Some(StockAction::OpenPage(Page::Lights))),
+            (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
+            (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
+            (Item::MediaNext, Some(StockAction::MediaNext)),
+            (Item::SystemMeter, Some(StockAction::OpenPage(Page::System))),
+            (Item::Mute, Some(StockAction::ToggleMute)),
+            (Item::VolumePill, Some(StockAction::OpenPage(Page::Volume))),
+        ];
+        let items = bar.page_items();
+        assert_eq!(items.len(), expected.len());
+        for (item, (kind, action)) in items.iter().zip(expected) {
+            assert_eq!(item.item, kind);
+            assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
+        }
+        // a plain tap on the volume key opens the page, a drag sets the level
+        let pill = items[8].bounds;
+        assert_eq!(
+            bar.drag_action_at(at(pill.x + pill.width - 1), false),
+            Some(StockAction::SetVolume(100))
+        );
+        assert_eq!(bar.drag_action_at(at(pill.x), false), Some(StockAction::SetVolume(0)));
+        assert_eq!(bar.drag_action_at(at(items[3].bounds.x + 5), false), None);
+        // the launcher key needs entries
+        let no_apps = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
+        assert_eq!(no_apps.action_at(at(APPS_CLOSE_X + 10), false), None);
+    }
+
+    #[test]
+    fn secondary_pages_close_and_sliders_span_their_track() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all());
+        for page in [Page::Volume, Page::Lights, Page::System] {
+            let bar = bar.unwrap().with_page(page);
+            assert_eq!(bar.page(), page);
+            assert_eq!(bar.action_at(at(APPS_CLOSE_X + 10), false), Some(StockAction::ClosePage));
+        }
+        let volume = bar.unwrap().with_page(Page::Volume);
+        let slider = volume.page_items()[2];
+        assert_eq!(slider.item, Item::VolumeSlider);
+        let track = volume.slider_track(slider.bounds);
+        assert_eq!(volume.action_at(at(track.x), false), Some(StockAction::SetVolume(0)));
+        assert_eq!(
+            volume.action_at(at(track.x + track.width / 2), false),
+            Some(StockAction::SetVolume(50))
+        );
+        assert_eq!(
+            volume.drag_action_at(at(slider.bounds.x + slider.bounds.width - 2), false),
+            Some(StockAction::SetVolume(100))
+        );
+        let lights = bar.unwrap().with_page(Page::Lights);
+        let items = lights.page_items();
+        assert_eq!(
+            lights.action_at(at(items[2].bounds.x + 10), false),
+            Some(StockAction::ToggleAutoBrightness)
+        );
+        assert!(matches!(
+            lights.drag_action_at(at(items[4].bounds.x + 200), false),
+            Some(StockAction::SetKeyboardBacklight(_))
+        ));
+        // the system page only shows readings
+        let system = bar.unwrap().with_page(Page::System);
+        let graph = system.page_items()[1].bounds;
+        assert_eq!(system.action_at(at(graph.x + 50), false), None);
+        // the launcher page needs entries
+        assert_eq!(bar.unwrap().with_page(Page::Apps).page(), Page::Main);
+    }
+
+    /// `T1_PREVIEW_DIR=/tmp cargo test -p t1-touchbar preview -- --ignored`
+    /// writes one PPM image per page, drawn by the real renderer code.
+    #[test]
+    #[ignore = "writes preview images"]
+    fn preview_pages() {
+        let Ok(dir) = std::env::var("T1_PREVIEW_DIR") else {
+            return;
+        };
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
+            .unwrap()
+            .with_apps(4, false);
+        let levels = StockLevels {
+            display_brightness: Some(55),
+            keyboard_backlight: Some(44),
+            volume: Some(34),
+            muted: false,
+            playing: Some(true),
+            progress: Some(400),
+            auto_brightness: Some(true),
+            mic_muted: Some(false),
+            output: Some(AudioOutput::Speakers),
+            effects: Some(true),
+            ..StockLevels::default()
+        };
+        let mut system = SystemInfo::default();
+        for second in 0..HISTORY {
+            let wave = (second * 37 % 23) as u16 * 4 + if second % 11 == 0 { 180 } else { 8 };
+            system.cpu_history.push_back(wave);
+        }
+        system.temperature_c = Some(54);
+        system.fan_rpm = Some(2_160);
+        system.memory_mib = Some((5_222, 15_680));
+        system.battery = Some(crate::system_info::Battery {
+            percent: 42,
+            deciwatts: 189,
+            charging: false,
+            on_battery: true,
+        });
+        system.gpu_level = Some("low".to_owned());
+        system.gpu_deciwatts = Some(70);
+        for (name, page) in [
+            ("main", Page::Main),
+            ("volume", Page::Volume),
+            ("lights", Page::Lights),
+            ("system", Page::System),
+        ] {
+            let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+            let mut frame =
+                Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+            bar.with_page(page)
+                .render_page(&mut frame, false, levels, None, &[], &system)
+                .unwrap();
+            let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
+            for chunk in pixels.chunks_exact(4) {
+                ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+            }
+            std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
+        }
+    }
+
+    #[test]
+    fn cpu_load_shows_a_decimal_below_ten_percent() {
+        assert_eq!(cpu_text(0), "0,0 %");
+        assert_eq!(cpu_text(5), "0,5 %");
+        assert_eq!(cpu_text(99), "9,9 %");
+        assert_eq!(cpu_text(100), "10 %");
+        assert_eq!(cpu_text(374), "37 %");
+        assert_eq!(cpu_text(1_000), "100 %");
     }
 
     #[test]
@@ -1089,20 +1745,16 @@ mod tests {
             StockCapabilities::DISPLAY_BRIGHTNESS | StockCapabilities::KEYBOARD_BACKLIGHT,
         )
         .unwrap();
-        assert_eq!(full.normal_controls(), reduced.normal_controls());
-        assert!(reduced.control_visible(Control::MediaPrevious));
-        assert!(!reduced.control_available(Control::MediaPrevious));
-        let media = full.normal_controls()[4].bounds;
-        let contact = DisplayContact::new(
-            1,
-            f64::from(media.x + media.width / 2),
-            f64::from(media.y + media.height / 2),
-        )
-        .unwrap();
-        assert_eq!(
-            full.action_at(contact, false),
-            Some(StockAction::MediaPrevious)
-        );
+        assert!(reduced.item_visible(Item::MediaPrevious));
+        assert!(!reduced.item_available(Item::MediaPrevious));
+        let media = full
+            .page_items()
+            .into_iter()
+            .find(|item| item.item == Item::MediaPrevious)
+            .unwrap()
+            .bounds;
+        let contact = at(media.x + media.width / 2);
+        assert_eq!(full.action_at(contact, false), Some(StockAction::MediaPrevious));
         assert_eq!(reduced.action_at(contact, false), None);
     }
 

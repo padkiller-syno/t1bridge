@@ -78,6 +78,22 @@ pub struct DesktopState {
     pub track_length_ms: Option<u64>,
     /// GNOME automatic brightness (`auto=0|1`).
     pub auto_brightness: Option<bool>,
+    /// Default source muted (`mic=0|1`).
+    pub mic_muted: Option<bool>,
+    /// Kind of the default sink (`sink=sp|hp|bt|usb`).
+    pub output_kind: Option<OutputKind>,
+    /// EasyEffects processing active (`fx=0|1`).
+    pub effects: Option<bool>,
+}
+
+/// Where the default sink plays.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OutputKind {
+    #[default]
+    Speakers,
+    Headphones,
+    Bluetooth,
+    Usb,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,6 +107,15 @@ pub enum DesktopAction {
     ShowKeyboardBacklight,
     /// Launches the application on this line of the provider's list.
     LaunchApp(u8),
+    /// Absolute display brightness and keyboard backlight, in percent (sliders).
+    SetDisplayBrightness(u8),
+    SetKeyboardBacklight(u8),
+    ToggleMic,
+    /// Makes the next hardware sink the default one.
+    CycleOutput,
+    ToggleEffects,
+    ToggleAutoBrightness,
+    ToggleNightLight,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,10 +241,17 @@ impl DesktopProvider {
         }
         let action = match action {
             DesktopAction::SetVolume(value) => DesktopAction::SetVolume(value.min(100)),
+            DesktopAction::SetDisplayBrightness(value) => {
+                DesktopAction::SetDisplayBrightness(value.min(100))
+            }
+            DesktopAction::SetKeyboardBacklight(value) => {
+                DesktopAction::SetKeyboardBacklight(value.min(100))
+            }
             action => action,
         };
-        if matches!(action, DesktopAction::SetVolume(_))
-            && let Some(pending @ DesktopAction::SetVolume(_)) = queue.pending.back_mut()
+        if is_absolute(action)
+            && let Some(pending) = queue.pending.back_mut()
+            && std::mem::discriminant(pending) == std::mem::discriminant(&action)
         {
             *pending = action;
         } else if queue.pending.len() < ACTION_QUEUE_CAPACITY {
@@ -230,6 +262,16 @@ impl DesktopProvider {
         self.actions.ready.notify_one();
         true
     }
+}
+
+/// Slider settings: only the latest pending value of each kind matters.
+const fn is_absolute(action: DesktopAction) -> bool {
+    matches!(
+        action,
+        DesktopAction::SetVolume(_)
+            | DesktopAction::SetDisplayBrightness(_)
+            | DesktopAction::SetKeyboardBacklight(_)
+    )
 }
 
 impl Drop for DesktopProvider {
@@ -361,6 +403,29 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::LaunchApp(index)) => {
             arguments.push(OsString::from("launch-app"));
             arguments.push(OsString::from(index.to_string()));
+        }
+        ProviderOperation::Desktop(DesktopAction::SetDisplayBrightness(value)) => {
+            arguments.push(OsString::from("set-display-brightness"));
+            arguments.push(OsString::from(value.min(100).to_string()));
+        }
+        ProviderOperation::Desktop(DesktopAction::SetKeyboardBacklight(value)) => {
+            arguments.push(OsString::from("set-keyboard-backlight"));
+            arguments.push(OsString::from(value.min(100).to_string()));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleMic) => {
+            arguments.push(OsString::from("toggle-mic"));
+        }
+        ProviderOperation::Desktop(DesktopAction::CycleOutput) => {
+            arguments.push(OsString::from("cycle-output"));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleEffects) => {
+            arguments.push(OsString::from("toggle-effects"));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleAutoBrightness) => {
+            arguments.push(OsString::from("toggle-auto-brightness"));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleNightLight) => {
+            arguments.push(OsString::from("toggle-night-light"));
         }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
@@ -532,6 +597,19 @@ fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
             Some(("pos", value)) => state.track_position_ms = Some(parse_millis(value)?),
             Some(("len", value)) => state.track_length_ms = Some(parse_millis(value)?),
             Some(("auto", value)) => state.auto_brightness = Some(parse_flag(value)?),
+            Some(("mic", value)) => state.mic_muted = Some(parse_flag(value)?),
+            Some(("fx", value)) => state.effects = Some(parse_flag(value)?),
+            Some(("sink", value)) => {
+                state.output_kind = Some(match value {
+                    "sp" => OutputKind::Speakers,
+                    "hp" => OutputKind::Headphones,
+                    "bt" => OutputKind::Bluetooth,
+                    "usb" => OutputKind::Usb,
+                    _ => return Err(DesktopProviderError::Status),
+                });
+            }
+            // a newer provider may report more: ignore unknown keys, reject malformed tokens
+            Some((key, _)) if !key.is_empty() => {}
             _ => return Err(DesktopProviderError::Status),
         }
     }
@@ -629,8 +707,11 @@ mod tests {
     #[test]
     fn status_parser_reads_optional_level_extras() {
         assert_eq!(
-            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0\n"),
+            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0 mic=1 sink=hp fx=0 later=7\n"),
             Ok(DesktopState {
+                mic_muted: Some(true),
+                output_kind: Some(OutputKind::Headphones),
+                effects: Some(false),
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,
@@ -648,7 +729,8 @@ mod tests {
         for invalid in [
             b"T1BRIDGE-DESKTOP 1 1 42 0 disp=101".as_slice(),
             b"T1BRIDGE-DESKTOP 1 1 42 0 play=2",
-            b"T1BRIDGE-DESKTOP 1 1 42 0 other=1",
+            b"T1BRIDGE-DESKTOP 1 1 42 0 sink=hdmi",
+            b"T1BRIDGE-DESKTOP 1 1 42 0 mic=2",
             b"T1BRIDGE-DESKTOP 1 1 42 kbd=3 0",
         ] {
             assert_eq!(parse_status(invalid), Err(DesktopProviderError::Status));

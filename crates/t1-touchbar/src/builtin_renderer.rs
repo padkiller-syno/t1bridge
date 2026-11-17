@@ -18,14 +18,18 @@ use t1_touchbar_hw::wire::{
     SubmitFrame, TapKeys, WireInputFrame,
 };
 
-use crate::desktop_provider::{DesktopAction, DesktopCapabilities, DesktopProvider, DesktopState};
+use crate::desktop_provider::{
+    DesktopAction, DesktopCapabilities, DesktopProvider, DesktopState, OutputKind,
+};
 use crate::framebuffer::Xrgb8888Frame;
 use crate::stock_art::AppIcon;
 use crate::gesture::{DisplayContact, GestureEngine, GestureSettings};
 use crate::overlay_state::{OverlayState, OverlayWatcher};
 use crate::stock_slice::{
-    FunctionKey, StepDirection, StockAction, StockBar, StockCapabilities, StockLevels,
+    AudioOutput, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
+    StockLevels,
 };
+use crate::system_info::{SystemInfo, SystemSampler};
 use crate::touch_id_overlay::TouchIdOverlay;
 
 const BUFFER_ID: u32 = 1;
@@ -49,6 +53,13 @@ const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
+/// Volume, lights and system pages go back to the main page after this idle time.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// System readings: every second on the system page, every two on the main page.
+const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
+const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
+/// Keyboard level restored by the backlight toggle when none was seen yet.
+const DEFAULT_KEYBOARD_LEVEL: u8 = 50;
 
 /// Static, redaction-safe failure from one hardware-service connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -361,6 +372,12 @@ struct RendererSession {
     gauge_last_update: Duration,
     track: Option<TrackClock>,
     apps: Vec<AppIcon>,
+    /// Last interaction on a secondary page (auto-close).
+    page_touched_at: Duration,
+    system: SystemInfo,
+    sampler: Option<SystemSampler>,
+    system_sampled_at: Option<Duration>,
+    keyboard_restore: u8,
     touch_context: Option<TouchIdContext>,
     touch_misses: u8,
     touch_attempt_start: Duration,
@@ -421,6 +438,11 @@ impl RendererSession {
             gauge_last_update: Duration::ZERO,
             track: None,
             apps: Vec::new(),
+            page_touched_at: Duration::ZERO,
+            system: SystemInfo::default(),
+            sampler: None,
+            system_sampled_at: None,
+            keyboard_restore: DEFAULT_KEYBOARD_LEVEL,
             touch_context: None,
             touch_misses: 0,
             touch_attempt_start: Duration::ZERO,
@@ -507,6 +529,9 @@ impl RendererSession {
                 }
                 let outcome = self.observe_input(frame)?;
                 self.dirty |= outcome.redraw;
+                if !self.input.is_idle() || !outcome.actions.is_empty() {
+                    self.page_touched_at = self.now;
+                }
                 for action in outcome.actions {
                     self.dispatch(action, connection, provider)?;
                 }
@@ -744,6 +769,68 @@ impl RendererSession {
                 self.set_apps_page(false);
                 Ok(())
             }
+            StockAction::OpenPage(page) => {
+                self.set_page(page);
+                Ok(())
+            }
+            StockAction::ClosePage => {
+                self.set_page(Page::Main);
+                Ok(())
+            }
+            StockAction::SetVolume(value) => {
+                self.levels.volume = Some(value);
+                self.shown_levels.volume = Some(value);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::SetVolume(value));
+                Ok(())
+            }
+            StockAction::SetDisplayBrightness(value) => {
+                self.levels.display_brightness = Some(value);
+                self.shown_levels.display_brightness = Some(value);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::SetDisplayBrightness(value));
+                Ok(())
+            }
+            StockAction::SetKeyboardBacklight(value) => {
+                self.set_keyboard_level(value, provider);
+                Ok(())
+            }
+            StockAction::ToggleKeyboardLight => {
+                let level = match self.levels.keyboard_backlight {
+                    Some(0) => self.keyboard_restore,
+                    _ => 0,
+                };
+                self.set_keyboard_level(level, provider);
+                Ok(())
+            }
+            StockAction::ToggleMic => {
+                self.levels.mic_muted = self.levels.mic_muted.map(|muted| !muted);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleMic);
+                Ok(())
+            }
+            StockAction::CycleOutput => {
+                dispatch_desktop(provider, DesktopAction::CycleOutput);
+                Ok(())
+            }
+            StockAction::ToggleEffects => {
+                self.levels.effects = self.levels.effects.map(|on| !on);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleEffects);
+                Ok(())
+            }
+            StockAction::ToggleAutoBrightness => {
+                self.levels.auto_brightness = self.levels.auto_brightness.map(|on| !on);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleAutoBrightness);
+                Ok(())
+            }
+            StockAction::ToggleNightLight => {
+                self.levels.night_light = !self.levels.night_light;
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleNightLight);
+                Ok(())
+            }
             StockAction::Escape | StockAction::Function(_) => unreachable!(),
         }
     }
@@ -811,7 +898,7 @@ impl RendererSession {
         .map_err(|_| BuiltinRendererError::Frame)?;
         let fn_visible = self.input.fn_pressed() && self.overlay_visual_state.is_none();
         self.stock
-            .render_with_apps(
+            .render_page(
                 &mut frame,
                 fn_visible,
                 StockLevels {
@@ -822,6 +909,7 @@ impl RendererSession {
                 },
                 self.input.pressed(),
                 &self.apps,
+                &self.system,
             )
             .map_err(|_| BuiltinRendererError::Frame)?;
         if self.overlay_opacity > 0 {
@@ -909,6 +997,8 @@ impl RendererSession {
         self.advance_track(now);
         self.advance_touch_timer();
         self.advance_gauges(now);
+        self.advance_page(now);
+        self.advance_system(now);
         if !self.display_off
             && !self.input.wait_for_touch_release
             && let Some(action) = self.input.take_repeat(now)
@@ -1102,6 +1192,61 @@ impl RendererSession {
             || self.shown_levels.volume != self.levels.volume
     }
 
+    fn set_page(&mut self, page: Page) {
+        let stock = self.stock.with_page(page);
+        if stock != self.stock {
+            self.stock = stock;
+            self.input.set_stock(stock);
+        }
+        self.page_touched_at = self.now;
+        self.system_sampled_at = None;
+        self.dirty = true;
+    }
+
+    fn set_keyboard_level(&mut self, value: u8, provider: Option<&DesktopProvider>) {
+        if let Some(level @ 1..) = self.levels.keyboard_backlight {
+            self.keyboard_restore = level;
+        }
+        self.levels.keyboard_backlight = Some(value);
+        self.shown_levels.keyboard_backlight = Some(value);
+        self.hold_local_levels();
+        dispatch_desktop(provider, DesktopAction::SetKeyboardBacklight(value));
+    }
+
+    /// Secondary pages close themselves once left untouched.
+    fn advance_page(&mut self, now: Duration) {
+        let secondary = matches!(self.stock.page(), Page::Volume | Page::Lights | Page::System);
+        if secondary
+            && self.input.is_idle()
+            && now.saturating_sub(self.page_touched_at) >= PAGE_TIMEOUT
+        {
+            self.set_page(Page::Main);
+        }
+    }
+
+    /// System readings, only while the meter or the system page is on screen.
+    fn advance_system(&mut self, now: Duration) {
+        let interval = match self.stock.page() {
+            Page::System => SYSTEM_PAGE_INTERVAL,
+            Page::Main => SYSTEM_METER_INTERVAL,
+            _ => return,
+        };
+        if self.display_off || self.input.fn_pressed() {
+            return;
+        }
+        if self
+            .system_sampled_at
+            .is_some_and(|at| now.saturating_sub(at) < interval)
+        {
+            return;
+        }
+        let sampler = self.sampler.get_or_insert_with(SystemSampler::discover);
+        let before = self.system.clone();
+        sampler.sample(&mut self.system);
+        self.system_sampled_at = Some(now);
+        self.dirty |= self.system != before;
+    }
+
     /// Rebuilds the bar geometry for the launcher entries and page state.
     fn set_apps_page(&mut self, open: bool) {
         let count = u8::try_from(self.apps.len()).unwrap_or(u8::MAX);
@@ -1169,7 +1314,8 @@ impl RendererSession {
         .with_apps(
             u8::try_from(self.apps.len()).unwrap_or(u8::MAX),
             self.stock.apps_open(),
-        );
+        )
+        .with_page(self.stock.page());
         self.stock = stock;
         self.input.set_stock(stock);
         self.adopt_levels(state);
@@ -1202,6 +1348,14 @@ impl RendererSession {
             night_light: state.night_light,
             progress: self.levels.progress,
             auto_brightness: state.auto_brightness,
+            mic_muted: state.mic_muted,
+            output: state.output_kind.map(|kind| match kind {
+                OutputKind::Speakers => AudioOutput::Speakers,
+                OutputKind::Headphones => AudioOutput::Headphones,
+                OutputKind::Bluetooth => AudioOutput::Bluetooth,
+                OutputKind::Usb => AudioOutput::Usb,
+            }),
+            effects: state.effects,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -1645,6 +1799,18 @@ impl InputInterpreter {
             {
                 continue;
             }
+            let dragged = match gesture {
+                crate::gesture::Gesture::DragStart(contact)
+                | crate::gesture::Gesture::Drag { to: contact, .. } => Some(contact),
+                _ => None,
+            };
+            if let Some(contact) = dragged {
+                if let Some(action) = self.stock.drag_action_at(contact, self.fn_pressed) {
+                    actions.retain(|queued| std::mem::discriminant(queued) != std::mem::discriminant(&action));
+                    actions.push(action);
+                }
+                continue;
+            }
             let Some(action) = self.stock.action_for_gesture(gesture, self.fn_pressed) else {
                 continue;
             };
@@ -1727,7 +1893,18 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::MediaPlayPause
         | StockAction::MediaNext
         | StockAction::ToggleApps
-        | StockAction::LaunchApp(_) => return None,
+        | StockAction::LaunchApp(_)
+        | StockAction::OpenPage(_)
+        | StockAction::ClosePage
+        | StockAction::SetVolume(_)
+        | StockAction::SetDisplayBrightness(_)
+        | StockAction::SetKeyboardBacklight(_)
+        | StockAction::ToggleMic
+        | StockAction::CycleOutput
+        | StockAction::ToggleEffects
+        | StockAction::ToggleAutoBrightness
+        | StockAction::ToggleNightLight
+        | StockAction::ToggleKeyboardLight => return None,
     })
 }
 
@@ -2542,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn range_controls_repeat_after_hold_and_do_not_add_a_release_step() {
+    fn held_page_keys_do_not_repeat_and_open_their_page_once_on_release() {
         let dimensions = dimensions();
         let stock = StockBar::new(
             dimensions.width(),
@@ -2556,32 +2733,11 @@ mod tests {
         interpreter
             .ingest_at(&input(1, false, vec![held]), None, Duration::ZERO)
             .unwrap();
-        assert_eq!(
-            interpreter.take_repeat(HOLD_REPEAT_DELAY),
-            Some(StockAction::StepDisplayBrightness(StepDirection::Down))
-        );
-        assert_eq!(
-            interpreter.take_repeat(
-                (HOLD_REPEAT_DELAY + HOLD_REPEAT_INTERVAL)
-                    .checked_sub(Duration::from_nanos(1))
-                    .unwrap()
-            ),
-            None
-        );
+        assert_eq!(interpreter.pressed(), Some(StockAction::OpenPage(Page::Lights)));
+        assert_eq!(interpreter.take_repeat(HOLD_REPEAT_DELAY), None);
         assert_eq!(
             interpreter.take_repeat(HOLD_REPEAT_DELAY + HOLD_REPEAT_INTERVAL),
-            Some(StockAction::StepDisplayBrightness(StepDirection::Down))
-        );
-        assert!(
-            interpreter
-                .ingest_at(
-                    &input(2, false, Vec::new()),
-                    None,
-                    HOLD_REPEAT_DELAY + HOLD_REPEAT_INTERVAL
-                )
-                .unwrap()
-                .actions
-                .is_empty()
+            None
         );
     }
 

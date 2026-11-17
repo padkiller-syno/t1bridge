@@ -9,6 +9,8 @@ const SAMPLE_COUNT: u32 = SAMPLE_GRID * SAMPLE_GRID;
 const NATIVE_PLATE_HEIGHT: u32 = 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// The « down » glyphs belonged to the former step keys; kept with the generated masks.
+#[allow(dead_code)]
 pub(crate) enum Symbol {
     DisplayDown,
     DisplayUp,
@@ -24,6 +26,59 @@ pub(crate) enum Symbol {
     Mute,
     VolumeDown,
     VolumeUp,
+    Mic,
+    MicOff,
+    Speakers,
+    Headphones,
+    Bluetooth,
+    Night,
+    Keyboard,
+    Effects,
+    Cpu,
+    Battery,
+}
+
+/// Horizontal placement of a text run inside its bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Writes `text` in the embedded font, vertically centred in `bounds`.
+/// Returns the drawn width (0 when nothing fits).
+pub(crate) fn draw_text(
+    frame: &mut Xrgb8888Frame<'_>,
+    bounds: Rectangle,
+    text: &str,
+    color: Rgb,
+    align: Align,
+) -> Result<u32, FramebufferError> {
+    let height = crate::overlay_font::LINE_HEIGHT;
+    if text.is_empty() || bounds.width == 0 || bounds.height < height {
+        return Ok(0);
+    }
+    let (width, mask) = text_mask(text, bounds.width);
+    if width == 0 {
+        return Ok(0);
+    }
+    let x = match align {
+        Align::Left => bounds.x,
+        Align::Center => bounds.x + (bounds.width - width) / 2,
+        Align::Right => bounds.x + bounds.width - width,
+    };
+    frame.blend_mask(
+        Rectangle {
+            x,
+            y: bounds.y + (bounds.height - height) / 2,
+            width,
+            height,
+        },
+        &mask,
+        color,
+    )?;
+    Ok(width)
 }
 
 /// Rounded plate shaded from `top` to `bottom`, one blended row at a time.
@@ -59,7 +114,27 @@ pub(crate) fn draw_gradient_plate(
     Ok(())
 }
 
-fn rounded_mask(width: u32, height: u32, radius: u32) -> Vec<u8> {
+/// Rounded-rectangle coverage, computed once per size: plates are redrawn on every
+/// frame (the system meter refreshes the bar every second or two) and their
+/// 16-sample antialiasing was most of the renderer's CPU time.
+fn rounded_mask(width: u32, height: u32, radius: u32) -> std::rc::Rc<[u8]> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(u32, u32, u32), std::rc::Rc<[u8]>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache
+            .entry((width, height, radius))
+            .or_insert_with(|| rounded_mask_uncached(width, height, radius).into())
+            .clone()
+    })
+}
+
+fn rounded_mask_uncached(width: u32, height: u32, radius: u32) -> Vec<u8> {
     let radius = f64::from(radius.min(width / 2).min(height / 2));
     rasterize(width, height, |x, y| {
         let left = radius;
@@ -228,6 +303,16 @@ pub(crate) fn draw_symbol(
         Symbol::Mute => stock_icons::MUTE,
         Symbol::VolumeDown => stock_icons::VOLUME_DOWN,
         Symbol::VolumeUp => stock_icons::VOLUME_UP,
+        Symbol::Mic => stock_icons::MIC,
+        Symbol::MicOff => stock_icons::MIC_OFF,
+        Symbol::Speakers => stock_icons::SPEAKERS,
+        Symbol::Headphones => stock_icons::HEADPHONES,
+        Symbol::Bluetooth => stock_icons::BLUETOOTH,
+        Symbol::Night => stock_icons::NIGHT,
+        Symbol::Keyboard => stock_icons::KEYBOARD,
+        Symbol::Effects => stock_icons::EFFECTS,
+        Symbol::Cpu => stock_icons::CPU,
+        Symbol::Battery => stock_icons::BATTERY,
     };
     draw_label(frame, bounds, mask, color)
 }
