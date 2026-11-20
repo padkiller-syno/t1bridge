@@ -1885,6 +1885,16 @@ mod tests {
             assert_eq!(PowerProfile::from_name(profile.name()), Some(profile));
         }
         assert_eq!(PowerProfile::from_name("turbo"), None);
+        // « 100 % » only with a battery charge limit, between the Radeon and the profiles
+        assert!(power.page_items().iter().all(|item| item.item != Item::FullCharge));
+        let charge = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all() | StockCapabilities::FULL_CHARGE)
+            .unwrap()
+            .with_page(Page::Power);
+        assert_eq!(centre(charge, Item::FullCharge), Some(StockAction::ToggleFullCharge));
+        assert_eq!(
+            centre(charge, Item::Profile(PowerProfile::Saver)),
+            Some(StockAction::SetPowerProfile(PowerProfile::Saver))
+        );
     }
 
     #[test]
