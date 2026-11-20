@@ -1383,7 +1383,10 @@ impl RendererSession {
         }
         // Levels never change the layout: adopt them at once, even mid-touch,
         // so gauges follow a held brightness or volume key.
+        // Optional keys (« Effets », « auto », « 100 % ») also change the layout:
+        // the first state may come from the provider script, without them.
         if self.desktop_state.capabilities == state.capabilities
+            && desktop_stock_capabilities(self.desktop_state) == desktop_stock_capabilities(state)
             && self.pending_desktop_state.is_none()
         {
             self.desktop_state = state;
@@ -2237,6 +2240,24 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn optional_keys_appear_when_a_later_state_offers_them() {
+        let mut session = session();
+        let first = DesktopState {
+            capabilities: DesktopCapabilities::AUDIO,
+            volume: Some(40),
+            ..DesktopState::default()
+        };
+        session.set_desktop_state(first).expect("first state");
+        assert!(!session.stock.capabilities_contain(StockCapabilities::FULL_CHARGE));
+        let later = DesktopState {
+            full_charge: Some(false),
+            ..first
+        };
+        session.set_desktop_state(later).expect("later state");
+        assert!(session.stock.capabilities_contain(StockCapabilities::FULL_CHARGE));
     }
 
     #[test]

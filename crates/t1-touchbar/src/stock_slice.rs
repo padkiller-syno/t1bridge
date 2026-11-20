@@ -606,6 +606,11 @@ impl StockBar {
         Self { page, ..self }
     }
 
+    #[must_use]
+    pub const fn capabilities_contain(self, capability: StockCapabilities) -> bool {
+        self.capabilities.contains(capability)
+    }
+
     /// Same bar knowing whether a call is in progress.
     #[must_use]
     pub const fn with_call(self, active: bool) -> Self {
