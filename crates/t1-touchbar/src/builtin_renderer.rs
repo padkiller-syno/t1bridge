@@ -341,6 +341,9 @@ fn desktop_stock_capabilities(state: DesktopState) -> StockCapabilities {
     if state.auto_brightness.is_none() {
         capabilities = capabilities | StockCapabilities::NO_AUTO_BRIGHTNESS;
     }
+    if state.full_charge.is_some() {
+        capabilities = capabilities | StockCapabilities::FULL_CHARGE;
+    }
     capabilities
 }
 
@@ -863,6 +866,12 @@ impl RendererSession {
                 self.levels.power_profile = Some(profile);
                 self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
+                Ok(())
+            }
+            StockAction::ToggleFullCharge => {
+                self.levels.full_charge = self.levels.full_charge.map(|on| !on);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::ToggleFullCharge);
                 Ok(())
             }
             StockAction::Escape | StockAction::Function(_) => unreachable!(),
@@ -1457,6 +1466,7 @@ impl RendererSession {
             camera_live: state.camera_live,
             camera_blocked: state.camera_blocked,
             power_profile: state.power_profile,
+            full_charge: state.full_charge,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -2007,7 +2017,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleNightLight
         | StockAction::ToggleKeyboardLight
         | StockAction::ToggleCamera
-        | StockAction::SetPowerProfile(_) => return None,
+        | StockAction::SetPowerProfile(_)
+        | StockAction::ToggleFullCharge => return None,
     })
 }
 

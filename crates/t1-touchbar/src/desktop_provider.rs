@@ -91,6 +91,9 @@ pub struct DesktopState {
     pub camera_blocked: bool,
     /// Active `power-profiles-daemon` profile (`prof=power-saver|balanced|performance`).
     pub power_profile: Option<crate::stock_slice::PowerProfile>,
+    /// Battery charge limit lifted (`Some(true)` = charges to 100 %); `None` when the
+    /// battery has no charge limit control (T2: SMC limit at 80 %).
+    pub full_charge: Option<bool>,
 }
 
 /// Where the default sink plays.
@@ -126,6 +129,8 @@ pub enum DesktopAction {
     /// Camera cut on purpose (black frames, real camera off), or back.
     ToggleCamera,
     SetPowerProfile(crate::stock_slice::PowerProfile),
+    /// Charge to 100 % this time, or back to the 80 % limit.
+    ToggleFullCharge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -465,6 +470,9 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
             arguments.push(OsString::from("set-power-profile"));
             arguments.push(OsString::from(profile.name()));
         }
+        ProviderOperation::Desktop(DesktopAction::ToggleFullCharge) => {
+            arguments.push(OsString::from("toggle-full-charge"));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -757,6 +765,7 @@ mod tests {
                 camera_live: false,
                 camera_blocked: false,
                 power_profile: None,
+                full_charge: None,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,

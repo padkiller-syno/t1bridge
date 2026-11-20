@@ -88,6 +88,8 @@ pub struct NativeStatus {
     panel_dpms: Option<PathBuf>,
     /// KWin (KDE) or Mutter (GNOME) seen on the bus; `None` until one appears.
     kde: Option<bool>,
+    /// Battery `charge_control_end_threshold` (T2: SMC charge limit), if any.
+    charge_limit: Option<PathBuf>,
 }
 
 impl NativeStatus {
@@ -125,6 +127,7 @@ impl NativeStatus {
             keyboard_backlight: keyboard_backlight_dir(),
             panel_dpms: panel_dpms_path(),
             kde: None,
+            charge_limit: charge_limit_path(),
         })
     }
 
@@ -159,6 +162,12 @@ impl NativeStatus {
                 .as_ref()
                 .is_some_and(|dir| dir.join("facetime-auto.off").exists()),
             power_profile: self.power_profile(),
+            // 0 = no limit set (charges to 100 %), like 100.
+            full_charge: self
+                .charge_limit
+                .as_deref()
+                .and_then(read_number)
+                .map(|limit| limit == 0 || limit >= 100),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -357,6 +366,19 @@ fn keyboard_backlight_dir() -> PathBuf {
             })
         })
         .unwrap_or(preferred)
+}
+
+/// Charge limit attribute of the system battery, if the driver offers one.
+fn charge_limit_path() -> Option<PathBuf> {
+    std::fs::read_dir("/sys/class/power_supply")
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("type")).is_ok_and(|kind| kind.trim() == "Battery")
+                && dir.join("charge_control_end_threshold").exists()
+        })
+        .map(|dir| dir.join("charge_control_end_threshold"))
 }
 
 /// `dpms` of the internal panel (`cardN-eDP-M`), if any.

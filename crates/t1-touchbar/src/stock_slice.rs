@@ -178,6 +178,8 @@ impl StockCapabilities {
     pub const NO_EFFECTS: Self = Self(16);
     /// The desktop has no automatic brightness (KDE): no « auto » key.
     pub const NO_AUTO_BRIGHTNESS: Self = Self(32);
+    /// The battery charge limit can be lifted: « 100 % » key on the energy page.
+    pub const FULL_CHARGE: Self = Self(64);
 
     #[must_use]
     pub const fn contains(self, capability: Self) -> bool {
@@ -218,6 +220,8 @@ pub struct StockLevels {
     pub camera_live: bool,
     /// Active power profile; `None` without `power-profiles-daemon`.
     pub power_profile: Option<PowerProfile>,
+    /// Battery charge limit lifted (charges to 100 %).
+    pub full_charge: Option<bool>,
     /// The camera is cut on purpose (black frames, real camera off).
     pub camera_blocked: bool,
 }
@@ -346,6 +350,8 @@ pub enum StockAction {
     /// Camera cut on purpose (black frames, real camera off), or back.
     ToggleCamera,
     SetPowerProfile(PowerProfile),
+    /// Charge to 100 % this time, or back to the charge limit.
+    ToggleFullCharge,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,6 +414,7 @@ enum Item {
     BatteryInfo,
     Gpu,
     Profile(PowerProfile),
+    FullCharge,
     CallInfo,
     CallMic,
     CallCamera,
@@ -493,6 +500,17 @@ const SYSTEM_PAGE: [Slot; 6] = [
 
 /// Battery, Radeon, then the three power profiles (the Radeon level follows the
 /// profile through `amdgpu-power-sync`).
+/// With a battery charge limit (T2): « 100 % » between the Radeon and the profiles.
+const POWER_PAGE_CHARGE: [Slot; 7] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::BatteryInfo, 278, 340, 1),
+    slot(Item::Gpu, 634, 220, 2),
+    slot(Item::FullCharge, 870, 144, 3),
+    slot(Item::Profile(PowerProfile::Saver), 1_030, 374, 4),
+    slot(Item::Profile(PowerProfile::Balanced), 1_412, 374, 4),
+    slot(Item::Profile(PowerProfile::Performance), 1_794, 376, 4),
+];
+
 const POWER_PAGE: [Slot; 6] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::BatteryInfo, 278, 420, 1),
@@ -783,6 +801,7 @@ impl StockBar {
             Item::CallMic => StockAction::ToggleMic,
             Item::CallCamera => StockAction::ToggleCamera,
             Item::Profile(profile) => StockAction::SetPowerProfile(profile),
+            Item::FullCharge => StockAction::ToggleFullCharge,
             Item::BatteryInfo | Item::Gpu if matches!(self.page, Page::System) => {
                 StockAction::OpenPage(Page::Power)
             }
@@ -1164,6 +1183,10 @@ impl StockBar {
                 };
                 stock_art::draw_text(frame, bounds, profile.label(), color, Align::Center)?;
             }
+            Item::FullCharge => {
+                let color = if levels.full_charge == Some(true) { PROGRESS_FILL } else { DIM_LABEL };
+                stock_art::draw_text(frame, bounds, "100 %", color, Align::Center)?;
+            }
         }
         Ok(())
     }
@@ -1541,6 +1564,9 @@ impl StockBar {
             }
             Page::Lights => &LIGHTS_PAGE,
             Page::System => &SYSTEM_PAGE,
+            Page::Power if self.capabilities.contains(StockCapabilities::FULL_CHARGE) => {
+                &POWER_PAGE_CHARGE
+            }
             Page::Power => &POWER_PAGE,
             Page::Call => &CALL_PAGE,
         };
@@ -1587,6 +1613,7 @@ impl StockBar {
             | Item::BatteryInfo
             | Item::Gpu
             | Item::Profile(_)
+            | Item::FullCharge
             | Item::CallInfo
             | Item::CallCamera => true,
         }
