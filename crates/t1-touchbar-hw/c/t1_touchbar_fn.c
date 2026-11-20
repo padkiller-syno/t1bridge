@@ -27,8 +27,12 @@ static int bit_is_set(const unsigned long *bits, unsigned int bit)
 static int keyboard_identity_matches(const char *name, unsigned int bus,
 				     int has_key_events, int has_fn_key)
 {
-	return name != NULL && strcmp(name, "Apple SPI Keyboard") == 0 &&
-	       bus == BUS_SPI && has_key_events && has_fn_key;
+	/* T1: SPI keyboard; T2: USB keyboard behind the T2 (hid-apple). */
+	return name != NULL && has_key_events && has_fn_key &&
+	       ((strcmp(name, "Apple SPI Keyboard") == 0 && bus == BUS_SPI) ||
+		(strcmp(name, "Apple Inc. Apple Internal Keyboard / Trackpad") ==
+			 0 &&
+		 bus == BUS_USB));
 }
 
 static enum t1_touchbar_io_status validate_keyboard(int descriptor)

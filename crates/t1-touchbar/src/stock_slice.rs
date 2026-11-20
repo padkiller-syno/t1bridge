@@ -174,6 +174,10 @@ impl StockCapabilities {
     pub const KEYBOARD_BACKLIGHT: Self = Self(2);
     pub const AUDIO: Self = Self(4);
     pub const MEDIA: Self = Self(8);
+    /// The desktop has no audio effects toggle (EasyEffects absent): no « Effets » key.
+    pub const NO_EFFECTS: Self = Self(16);
+    /// The desktop has no automatic brightness (KDE): no « auto » key.
+    pub const NO_AUTO_BRIGHTNESS: Self = Self(32);
 
     #[must_use]
     pub const fn contains(self, capability: Self) -> bool {
@@ -448,6 +452,24 @@ const VOLUME_PAGE: [Slot; 6] = [
     slot(Item::Output, 1_446, 260, 3),
     slot(Item::Mic, 1_714, 220, 3),
     slot(Item::Effects, 1_942, 228, 3),
+];
+
+/// Without « Effets », the volume slider takes its place.
+const VOLUME_PAGE_PLAIN: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::Mute, 278, 140, 1),
+    slot(Item::VolumeSlider, 434, 1_224, 2),
+    slot(Item::Output, 1_674, 260, 3),
+    slot(Item::Mic, 1_942, 228, 3),
+];
+
+/// Without « auto », the display slider takes its place.
+const LIGHTS_PAGE_PLAIN: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::DisplaySlider, 278, 864, 1),
+    slot(Item::NightLight, 1_158, 136, 2),
+    slot(Item::KeyboardSlider, 1_310, 664, 3),
+    slot(Item::KeyboardToggle, 1_990, 180, 4),
 ];
 
 const LIGHTS_PAGE: [Slot; 6] = [
@@ -1510,7 +1532,13 @@ impl StockBar {
     fn page_items(self) -> Vec<LaidOutItem> {
         let slots: &[Slot] = match self.page {
             Page::Main | Page::Apps => &MAIN_PAGE,
+            Page::Volume if self.capabilities.contains(StockCapabilities::NO_EFFECTS) => {
+                &VOLUME_PAGE_PLAIN
+            }
             Page::Volume => &VOLUME_PAGE,
+            Page::Lights if self.capabilities.contains(StockCapabilities::NO_AUTO_BRIGHTNESS) => {
+                &LIGHTS_PAGE_PLAIN
+            }
             Page::Lights => &LIGHTS_PAGE,
             Page::System => &SYSTEM_PAGE,
             Page::Power => &POWER_PAGE,

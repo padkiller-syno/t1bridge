@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 const DISPLAY_CLASS: &str = "/sys/class/backlight";
 const LED_CLASS: &str = "/sys/class/leds";
 const KEYBOARD_BACKLIGHT_FUNCTION: &str = "kbd_backlight";
+/// T2 Macs: the Touch Bar's own backlight (hid-appletb-bl) is not the display.
+const TOUCH_BAR_BACKLIGHT: &str = "appletb_backlight";
 const MAX_ATTRIBUTE_LENGTH: u64 = 20;
 const BRIGHTNESS_STEPS: u32 = 16;
 
@@ -108,7 +110,7 @@ impl SystemBrightnessControls {
 
     fn discover_in(display_root: &Path, led_root: &Path) -> Self {
         Self {
-            display: discover_unique(display_root, |_| true).ok(),
+            display: discover_unique(display_root, |name| name != TOUCH_BAR_BACKLIGHT).ok(),
             keyboard: discover_unique(led_root, is_keyboard_backlight).ok(),
         }
     }

@@ -53,6 +53,8 @@ pub struct SystemSampler {
     gpu_power: Option<PathBuf>,
     gpu_level: Option<PathBuf>,
     battery: Option<PathBuf>,
+    /// Mains supply `online` attribute (`ADP1` on the T1, `macsmc-ac` on the T2).
+    mains_online: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +77,10 @@ impl SystemSampler {
                 match name.trim() {
                     "coretemp" => sampler.temperature = Some(dir.join("temp1_input")),
                     "applesmc" => sampler.fan = Some(dir.join("fan1_input")),
+                    // T2 Macs (t2linux): fans through the SMC hwmon driver.
+                    "macsmc_hwmon" if dir.join("fan1_input").exists() => {
+                        sampler.fan = Some(dir.join("fan1_input"));
+                    }
                     "amdgpu" => sampler.gpu_power = Some(dir.join("power1_input")),
                     _ => {}
                 }
@@ -95,9 +101,24 @@ impl SystemSampler {
                 }
             }
         }
-        let battery = Path::new("/sys/class/power_supply/BAT0");
-        if battery.exists() {
-            sampler.battery = Some(battery.to_path_buf());
+        // By type, not by name: `BAT0`/`ADP1` on the T1, `macsmc-battery`/`macsmc-ac` on the T2.
+        if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+            let mut supplies: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            supplies.sort();
+            for dir in supplies {
+                let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+                let device_scope = fs::read_to_string(dir.join("scope"))
+                    .is_ok_and(|scope| scope.trim() == "Device");
+                match kind.trim() {
+                    "Battery" if sampler.battery.is_none() && !device_scope => {
+                        sampler.battery = Some(dir);
+                    }
+                    "Mains" if sampler.mains_online.is_none() => {
+                        sampler.mains_online = Some(dir.join("online"));
+                    }
+                    _ => {}
+                }
+            }
         }
         sampler
     }
@@ -139,7 +160,10 @@ impl SystemSampler {
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())
             .map(|level| level.trim().to_owned());
-        info.battery = self.battery.as_deref().and_then(read_battery);
+        info.battery = self
+            .battery
+            .as_deref()
+            .and_then(|dir| read_battery(dir, self.mains_online.as_deref()));
     }
 }
 
@@ -147,7 +171,7 @@ fn read_number(path: &Path) -> Option<i64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-fn read_battery(dir: &Path) -> Option<Battery> {
+fn read_battery(dir: &Path, mains_online: Option<&Path>) -> Option<Battery> {
     let number = |name: &str| read_number(&dir.join(name));
     let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
     let percent = match (number("charge_now"), number("charge_full")) {
@@ -161,9 +185,9 @@ fn read_battery(dir: &Path) -> Option<Battery> {
             / 100_000_000_000,
         _ => 0,
     };
-    let online = fs::read_to_string("/sys/class/power_supply/ADP1/online")
-        .map(|text| text.trim() == "1")
-        .unwrap_or(false);
+    let online = mains_online
+        .and_then(|path| fs::read_to_string(path).ok())
+        .is_some_and(|text| text.trim() == "1");
     Some(Battery {
         percent: u8::try_from(percent.clamp(0, 100)).unwrap_or(100),
         deciwatts: u32::try_from(deciwatts).unwrap_or(u32::MAX),

@@ -1,4 +1,5 @@
-//! Native desktop status for the MacBookPro13,3 (GNOME + PipeWire), replacing the
+//! Native desktop status for the MacBookPro13,3 (GNOME + PipeWire) and the
+//! MacBookPro15,1 (T2, KDE Plasma + PipeWire), replacing the
 //! provider script's `status` operation that used to be spawned every second.
 //!
 //! - audio: a PulseAudio-protocol client (`pipewire-pulse`); one connection is
@@ -12,6 +13,9 @@
 //!   only when the dconf database file changes;
 //! - calls: an application recording from the microphone (its stream), and the
 //!   virtual camera state written by `facetime-auto` in `$XDG_RUNTIME_DIR`.
+//!
+//! On KDE (KWin on the session bus) the GNOME-only sources are replaced: display
+//! power from the internal panel's DRM `dpms` attribute, Night Color from KWin.
 //!
 //! Any missing piece makes [`NativeStatus::status`] return `None`, and the caller
 //! falls back to the provider script. Actions stay in the script: they only run on
@@ -41,6 +45,8 @@ const PLAYER_LIST_TTL: Duration = Duration::from_secs(5);
 const AUDIO_RETRY: Duration = Duration::from_secs(2);
 const DISPLAY_BACKLIGHT: &str = "/sys/class/backlight/gmux_backlight";
 const KEYBOARD_BACKLIGHT: &str = "/sys/class/leds/spi::kbd_backlight";
+const LED_CLASS: &str = "/sys/class/leds";
+const DRM_CLASS: &str = "/sys/class/drm";
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 
@@ -60,6 +66,7 @@ struct AudioState {
 #[derive(Debug, Default)]
 struct SettingsCache {
     stamp: Option<SystemTime>,
+    checked: bool,
     auto_brightness: Option<bool>,
     effects_bypassed: Option<bool>,
 }
@@ -75,6 +82,12 @@ pub struct NativeStatus {
     settings: SettingsCache,
     dconf: PathBuf,
     runtime: Option<PathBuf>,
+    /// Keyboard backlight LED (`spi::kbd_backlight` on the T1, `:white:kbd_backlight` on the T2).
+    keyboard_backlight: PathBuf,
+    /// `dpms` attribute of the internal panel, for KDE.
+    panel_dpms: Option<PathBuf>,
+    /// KWin (KDE) or Mutter (GNOME) seen on the bus; `None` until one appears.
+    kde: Option<bool>,
 }
 
 impl NativeStatus {
@@ -109,6 +122,9 @@ impl NativeStatus {
             settings: SettingsCache::default(),
             dconf: config.join("dconf/user"),
             runtime: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            keyboard_backlight: keyboard_backlight_dir(),
+            panel_dpms: panel_dpms_path(),
+            kde: None,
         })
     }
 
@@ -125,10 +141,11 @@ impl NativeStatus {
             muted: audio.muted,
             display_off: self.display_off(),
             display_brightness: backlight_percent(Path::new(DISPLAY_BACKLIGHT)),
-            keyboard_backlight: backlight_percent(Path::new(KEYBOARD_BACKLIGHT)),
+            keyboard_backlight: backlight_percent(&self.keyboard_backlight),
             external_output: audio.kind != OutputKind::Speakers,
             night_light: self.night_light(),
-            auto_brightness: Some(self.settings.auto_brightness.unwrap_or(true)),
+            // `None`: no GNOME automatic brightness (KDE has none).
+            auto_brightness: self.settings.auto_brightness,
             mic_muted: audio.mic_muted,
             output_kind: Some(audio.kind),
             effects: audio
@@ -175,7 +192,14 @@ impl NativeStatus {
     }
 
     /// Mutter reports the desktop display powered down (`PowerSaveMode` ≠ 0).
-    fn display_off(&self) -> bool {
+    fn display_off(&mut self) -> bool {
+        if self.kde() {
+            return self
+                .panel_dpms
+                .as_ref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .is_some_and(|state| state.trim() == "Off");
+        }
         self.property(
             "org.gnome.Mutter.DisplayConfig",
             "/org/gnome/Mutter/DisplayConfig",
@@ -186,7 +210,19 @@ impl NativeStatus {
         .is_some_and(|mode| mode != 0)
     }
 
-    fn night_light(&self) -> bool {
+    fn night_light(&mut self) -> bool {
+        if self.kde() {
+            let flag = |name| {
+                self.property(
+                    "org.kde.KWin.NightLight",
+                    "/org/kde/KWin/NightLight",
+                    "org.kde.KWin.NightLight",
+                    name,
+                )
+                .and_then(|value| bool::try_from(value).ok())
+            };
+            return flag("enabled").unwrap_or(false) && !flag("inhibited").unwrap_or(false);
+        }
         self.property(
             "org.gnome.SettingsDaemon.Color",
             "/org/gnome/SettingsDaemon/Color",
@@ -249,12 +285,37 @@ impl NativeStatus {
         true
     }
 
-    /// Re-reads the GNOME settings only when the dconf database was written.
+    /// KDE when KWin owns its name on the session bus, GNOME when Mutter does;
+    /// asked again on each call until one of them is seen.
+    fn kde(&mut self) -> bool {
+        if let Some(kde) = self.kde {
+            return kde;
+        }
+        let Ok(proxy) = DBusProxy::new(&self.bus) else {
+            return false;
+        };
+        let owned = |name: &'static str| {
+            zbus::names::BusName::try_from(name)
+                .ok()
+                .and_then(|name| proxy.name_has_owner(name).ok())
+                .unwrap_or(false)
+        };
+        if owned("org.kde.KWin") {
+            self.kde = Some(true);
+        } else if owned("org.gnome.Mutter.DisplayConfig") {
+            self.kde = Some(false);
+        }
+        self.kde.unwrap_or(false)
+    }
+
+    /// Re-reads the GNOME settings only when the dconf database was written
+    /// (once only if there is no dconf database).
     fn refresh_settings(&mut self) {
         let stamp = std::fs::metadata(&self.dconf).and_then(|meta| meta.modified()).ok();
-        if stamp.is_some() && stamp == self.settings.stamp {
+        if stamp == self.settings.stamp && self.settings.checked {
             return;
         }
+        self.settings.checked = true;
         self.settings.stamp = stamp;
         self.settings.auto_brightness =
             gsettings_flag("org.gnome.settings-daemon.plugins.power", "ambient-enabled");
@@ -278,6 +339,38 @@ fn gsettings_flag(schema: &str, key: &str) -> Option<bool> {
         "false" => Some(false),
         _ => None,
     }
+}
+
+/// The T1's SPI keyboard LED if present, else the only `*:kbd_backlight` LED.
+fn keyboard_backlight_dir() -> PathBuf {
+    let preferred = PathBuf::from(KEYBOARD_BACKLIGHT);
+    if preferred.exists() {
+        return preferred;
+    }
+    std::fs::read_dir(LED_CLASS)
+        .ok()
+        .and_then(|entries| {
+            entries.filter_map(Result::ok).map(|entry| entry.path()).find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "kbd_backlight" || name.ends_with(":kbd_backlight"))
+            })
+        })
+        .unwrap_or(preferred)
+}
+
+/// `dpms` of the internal panel (`cardN-eDP-M`), if any.
+fn panel_dpms_path() -> Option<PathBuf> {
+    std::fs::read_dir(DRM_CLASS)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("card") && name.contains("-eDP-"))
+        })
+        .map(|path| path.join("dpms"))
 }
 
 fn read_number(path: &Path) -> Option<u64> {
@@ -519,7 +612,10 @@ fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
         OutputKind::Bluetooth
     } else if bus.starts_with(b"usb") || name.starts_with(b"alsa_output.usb") {
         OutputKind::Usb
-    } else if port.windows(10).any(|window| window == b"headphones") {
+    } else if port.windows(10).any(|window| window == b"headphones")
+        // T2 (apple-t2-audio-config): one sink per output, `…HiFi__Headphones__sink`
+        || name.windows(10).any(|window| window.eq_ignore_ascii_case(b"headphones"))
+    {
         OutputKind::Headphones
     } else {
         OutputKind::Speakers

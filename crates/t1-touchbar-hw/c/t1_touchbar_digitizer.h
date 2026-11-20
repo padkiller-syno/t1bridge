@@ -8,7 +8,11 @@
 
 #define T1_TOUCHBAR_DIGITIZER_REPORT_SIZE 52U
 
-/* Opens the unique descriptor-validated T1 hidraw digitizer, nonblocking. */
+/*
+ * Opens the unique descriptor-validated T1 hidraw digitizer, nonblocking; on a
+ * T2 Mac, falls back to the hid-multitouch evdev node, whose reads are
+ * converted to the same 52-byte report.
+ */
 enum t1_touchbar_io_status t1_touchbar_digitizer_open(int *descriptor);
 
 /*

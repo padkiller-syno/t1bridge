@@ -335,6 +335,12 @@ fn desktop_stock_capabilities(state: DesktopState) -> StockCapabilities {
     if state.capabilities.contains(DesktopCapabilities::MEDIA) {
         capabilities = capabilities | StockCapabilities::MEDIA;
     }
+    if state.effects.is_none() {
+        capabilities = capabilities | StockCapabilities::NO_EFFECTS;
+    }
+    if state.auto_brightness.is_none() {
+        capabilities = capabilities | StockCapabilities::NO_AUTO_BRIGHTNESS;
+    }
     capabilities
 }
 
@@ -2197,7 +2203,9 @@ mod tests {
                 dimensions().height(),
                 StockCapabilities::DISPLAY_BRIGHTNESS
                     | StockCapabilities::AUDIO
-                    | StockCapabilities::MEDIA,
+                    | StockCapabilities::MEDIA
+                    | StockCapabilities::NO_EFFECTS
+                    | StockCapabilities::NO_AUTO_BRIGHTNESS,
             )
             .unwrap()
         );
@@ -2212,7 +2220,9 @@ mod tests {
             StockBar::new(
                 dimensions().width(),
                 dimensions().height(),
-                StockCapabilities::DISPLAY_BRIGHTNESS,
+                StockCapabilities::DISPLAY_BRIGHTNESS
+                    | StockCapabilities::NO_EFFECTS
+                    | StockCapabilities::NO_AUTO_BRIGHTNESS,
             )
             .unwrap()
         );
