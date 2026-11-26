@@ -55,8 +55,10 @@ const TAP_BOUNCE: Duration = Duration::from_millis(400);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
-/// Volume, lights and system pages go back to the main page after this idle time.
+/// Volume, lights and power pages go back to the main page after this idle time.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// The system monitor stays longer: it is read, not operated.
+const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The launcher page goes back to the main page when no application was picked.
 const APPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// System readings: every second on the system page, every two on the main page.
@@ -1277,14 +1279,14 @@ impl RendererSession {
 
     /// Secondary pages close themselves once left untouched.
     fn advance_page(&mut self, now: Duration) {
-        let secondary = matches!(
-            self.stock.page(),
-            Page::Volume | Page::Lights | Page::System | Page::Power
-        );
-        if secondary
-            && self.input.is_idle()
-            && now.saturating_sub(self.page_touched_at) >= PAGE_TIMEOUT
-        {
+        let timeout = match self.stock.page() {
+            Page::Volume | Page::Lights | Page::Power => Some(PAGE_TIMEOUT),
+            Page::System => Some(SYSTEM_PAGE_TIMEOUT),
+            _ => None,
+        };
+        if timeout.is_some_and(|timeout| {
+            self.input.is_idle() && now.saturating_sub(self.page_touched_at) >= timeout
+        }) {
             self.set_page(Page::Main);
         }
         if self.stock.apps_open()
