@@ -162,6 +162,8 @@ impl NativeStatus {
                 .runtime
                 .as_ref()
                 .is_some_and(|dir| dir.join("facetime-auto.off").exists()),
+            no_camera_switch: std::env::var_os("HOME")
+                .is_none_or(|home| !std::path::Path::new(&home).join(".local/bin/facetime-auto").exists()),
             power_profile: self.power_profile(),
             // 0 = no limit set (charges to 100 %), like 100.
             full_charge: self

@@ -89,6 +89,8 @@ pub struct DesktopState {
     /// Virtual camera feeding the real camera; camera cut on purpose.
     pub camera_live: bool,
     pub camera_blocked: bool,
+    /// No way to cut the camera (no `facetime-auto`, T2): the key is only an indicator.
+    pub no_camera_switch: bool,
     /// Active `power-profiles-daemon` profile (`prof=power-saver|balanced|performance`).
     pub power_profile: Option<crate::stock_slice::PowerProfile>,
     /// Battery charge limit lifted (`Some(true)` = charges to 100 %); `None` when the
@@ -764,6 +766,7 @@ mod tests {
                 call: None,
                 camera_live: false,
                 camera_blocked: false,
+                no_camera_switch: false,
                 power_profile: None,
                 full_charge: None,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,

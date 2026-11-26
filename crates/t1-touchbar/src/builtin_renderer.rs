@@ -344,6 +344,9 @@ fn desktop_stock_capabilities(state: DesktopState) -> StockCapabilities {
     if state.full_charge.is_some() {
         capabilities = capabilities | StockCapabilities::FULL_CHARGE;
     }
+    if state.no_camera_switch {
+        capabilities = capabilities | StockCapabilities::NO_CAMERA_SWITCH;
+    }
     capabilities
 }
 

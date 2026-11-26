@@ -180,6 +180,9 @@ impl StockCapabilities {
     pub const NO_AUTO_BRIGHTNESS: Self = Self(32);
     /// The battery charge limit can be lifted: « 100 % » key on the energy page.
     pub const FULL_CHARGE: Self = Self(64);
+    /// The camera cannot be cut (no `facetime-auto`, T2): the call page camera
+    /// key only shows whether the camera is in use.
+    pub const NO_CAMERA_SWITCH: Self = Self(128);
 
     #[must_use]
     pub const fn contains(self, capability: Self) -> bool {
@@ -804,6 +807,9 @@ impl StockBar {
             }
             Item::KeyboardToggle => StockAction::ToggleKeyboardLight,
             Item::CallMic => StockAction::ToggleMic,
+            Item::CallCamera if self.capabilities.contains(StockCapabilities::NO_CAMERA_SWITCH) => {
+                return None;
+            }
             Item::CallCamera => StockAction::ToggleCamera,
             Item::Profile(profile) => StockAction::SetPowerProfile(profile),
             Item::FullCharge => StockAction::ToggleFullCharge,
@@ -2025,6 +2031,18 @@ mod tests {
             }
             std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
         }
+    }
+
+    #[test]
+    fn camera_key_is_only_an_indicator_without_camera_switch() {
+        let call = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all() | StockCapabilities::NO_CAMERA_SWITCH)
+            .unwrap()
+            .with_page(Page::Call);
+        let items = call.page_items();
+        let camera = items.iter().find(|item| item.item == Item::CallCamera).unwrap().bounds;
+        assert_eq!(call.action_at(at(camera.x + camera.width / 2), false), None);
+        let mic = items.iter().find(|item| item.item == Item::CallMic).unwrap().bounds;
+        assert_eq!(call.action_at(at(mic.x + mic.width / 2), false), Some(StockAction::ToggleMic));
     }
 
     #[test]
