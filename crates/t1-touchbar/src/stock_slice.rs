@@ -1590,22 +1590,15 @@ impl StockBar {
             .flatten()
     }
 
-    /// Escape plus F1-F12, and the launcher key after escape when apps exist.
+    /// Escape plus F1-F12 only: the launcher key stays on the normal row.
+    #[allow(clippy::unused_self)]
     const fn function_slot_count(self) -> u32 {
-        if self.app_count > 0 {
-            FUNCTION_SLOT_COUNT + 1
-        } else {
-            FUNCTION_SLOT_COUNT
-        }
+        FUNCTION_SLOT_COUNT
     }
 
+    #[allow(clippy::unused_self)]
     const fn function_action(self, slot: u32) -> Option<StockAction> {
-        match (self.app_count > 0, slot) {
-            (true, 1) => Some(StockAction::ToggleApps),
-            (true, 0) => function_action(0),
-            (true, _) => function_action(slot - 1),
-            (false, _) => function_action(slot),
-        }
+        function_action(slot)
     }
 
     /// Normal-row escape keeps the 13-slot width whether or not the launcher exists.
@@ -1927,16 +1920,16 @@ mod tests {
     }
 
     #[test]
-    fn launcher_key_follows_escape_in_the_fn_row_only() {
+    fn fn_row_keeps_only_escape_and_function_keys_with_a_launcher() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
         let key = bar.function_slot(1);
         assert_eq!(
             bar.action_for_gesture(tap(f64::from(key.x + key.width / 2), 30.0), true),
-            Some(StockAction::ToggleApps)
+            Some(StockAction::Function(FunctionKey::F1))
         );
-        let last = bar.function_slot(13);
+        let last = bar.function_slot(12);
         assert_eq!(
             bar.action_for_gesture(tap(f64::from(last.x + last.width / 2), 30.0), true),
             Some(StockAction::Function(FunctionKey::F12))
