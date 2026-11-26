@@ -933,8 +933,10 @@ impl RendererSession {
         }
         self.render()?;
         // Unchanged pixels (a sample that moves no pixel, an equal redraw) are
-        // not sent: no copy to the panel, no USB transfer.
-        let Some(damage) = frame_damage(
+        // not sent: no copy to the panel, no USB transfer. A changed frame is
+        // still sent whole: partial rectangles wedged the T2 panel (appletbdrm
+        // USB timeouts -110 within two minutes, 26/11/2026).
+        let Some(_changed) = frame_damage(
             &self.presented,
             self.frame.as_mut_slice(),
             self.stride,
@@ -952,7 +954,7 @@ impl RendererSession {
             message: ClientMessage::SubmitFrame(SubmitFrame {
                 buffer_id: BUFFER_ID,
                 frame_id,
-                damage,
+                damage: Vec::new(),
             }),
         };
         if let Err(error) = connection.send_request(&message, Some(self.dimensions), None) {
