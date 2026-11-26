@@ -138,29 +138,52 @@ enum t1_touchbar_io_status t1_touchbar_wait_events(
 	uint32_t client_interest, unsigned int timeout_ms,
 	uint32_t *ready_events)
 {
+	return t1_touchbar_wait_events_aux(digitizer_descriptor, fn_descriptor,
+					   client_descriptor, client_interest,
+					   -1, 0, timeout_ms, ready_events);
+}
+
+enum t1_touchbar_io_status t1_touchbar_wait_events_aux(
+	int digitizer_descriptor, int fn_descriptor, int client_descriptor,
+	uint32_t client_interest, int aux_descriptor, int aux_events,
+	unsigned int timeout_ms, uint32_t *ready_events)
+{
 	const uint32_t client_mask = T1_TOUCHBAR_CLIENT_READABLE |
 		T1_TOUCHBAR_CLIENT_WRITABLE;
-	struct pollfd watched[3] = {
+	struct pollfd watched[4] = {
 		{ .fd = digitizer_descriptor, .events = POLLIN },
 		{ .fd = fn_descriptor, .events = POLLIN },
 		{ .fd = client_descriptor },
+		{ .fd = aux_descriptor },
 	};
 	enum t1_touchbar_io_status status;
 	short client_poll_events = 0;
+	nfds_t count = 2;
 
 	if (digitizer_descriptor < 0 || fn_descriptor < 0 ||
 	    client_descriptor < -1 || ready_events == NULL ||
 	    (client_interest & ~client_mask) != 0 ||
-	    ((client_descriptor == -1) != (client_interest == 0)))
+	    ((client_descriptor == -1) != (client_interest == 0)) ||
+	    aux_descriptor < -1 ||
+	    ((aux_descriptor == -1) != (aux_events == 0)) ||
+	    (aux_events & ~(POLLIN | POLLOUT | POLLPRI)) != 0)
 		return T1_TOUCHBAR_IO_ERROR_ARGUMENT;
 	if ((client_interest & T1_TOUCHBAR_CLIENT_READABLE) != 0)
 		client_poll_events |= POLLIN;
 	if ((client_interest & T1_TOUCHBAR_CLIENT_WRITABLE) != 0)
 		client_poll_events |= POLLOUT;
 	watched[2].events = client_poll_events;
+	if (client_descriptor == -1) {
+		/* poll() skips negative descriptors, keeping the slots fixed. */
+		watched[2].events = 0;
+	}
+	watched[3].events = (short)aux_events;
+	if (aux_descriptor != -1)
+		count = 4;
+	else if (client_descriptor != -1)
+		count = 3;
 	*ready_events = 0;
-	status = poll_descriptors(watched, client_descriptor == -1 ? 2 : 3,
-				  timeout_ms);
+	status = poll_descriptors(watched, count, timeout_ms);
 	if (status != T1_TOUCHBAR_IO_OK)
 		return status;
 	status = validate_input(&watched[0]);
@@ -182,6 +205,12 @@ enum t1_touchbar_io_status t1_touchbar_wait_events(
 			*ready_events |= T1_TOUCHBAR_CLIENT_WRITABLE;
 		if ((watched[2].revents & (POLLERR | POLLHUP)) != 0)
 			*ready_events |= client_interest;
+	}
+	if (aux_descriptor != -1) {
+		if ((watched[3].revents & POLLNVAL) != 0)
+			return T1_TOUCHBAR_IO_ERROR_IO;
+		if ((watched[3].revents & (aux_events | POLLERR | POLLHUP)) != 0)
+			*ready_events |= T1_TOUCHBAR_AUX_READY;
 	}
 	return *ready_events == 0 ? T1_TOUCHBAR_IO_ERROR_IO :
 		T1_TOUCHBAR_IO_OK;

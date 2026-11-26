@@ -13,8 +13,8 @@ use t1_platform::seqpacket::{
 use t1_platform::system_brightness::{BrightnessKind, BrightnessStep, SystemBrightnessControls};
 use t1_platform::touchbar_drm::{TouchBarDamageRectangle, TouchBarDisplay, TouchBarDrmError};
 use t1_platform::touchbar_io::{
-    ClientInterest, DigitizerRead, EventWait, FnRead, ReadyInputs, TouchBarDigitizer,
-    TouchBarFnInput, TouchBarKey, TouchBarKeyboard, wait_events,
+    ClientInterest, DigitizerRead, EventWait, FnRead, POLL_READABLE, ReadyEvents, ReadyInputs,
+    TouchBarDigitizer, TouchBarFnInput, TouchBarKey, TouchBarKeyboard, wait_events,
 };
 use t1_platform::touchbar_session::{
     SessionBrightnessKind, SessionRevalidation, TouchBarSessionWatch,
@@ -32,8 +32,14 @@ use crate::wire::{
 };
 
 const SOCKET_PATH: &std::ffi::CStr = c"/run/t1bridge/touchbar.sock";
-const INPUT_WAIT_MS: u32 = 10;
-const SESSION_REVALIDATE_INTERVAL: Duration = Duration::from_millis(50);
+/// Longest sleep without a renderer: the listening socket wakes the loop, this
+/// is only a safety net.
+const IDLE_WAIT_MS: u32 = 1_000;
+/// Seat changes wake the loop through the sd-login monitor; this periodic
+/// revalidation is only a safety net behind it.
+const SESSION_REVALIDATE_INTERVAL: Duration = Duration::from_secs(1);
+/// Wait used while sd-login asks for a deadline or its monitor is unavailable.
+const SESSION_MONITOR_FALLBACK_MS: u32 = 50;
 const BRIGHTNESS_ACTION_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_INPUT_DRAIN: usize = 32;
 const BASE_SERVICE_FEATURES: FeatureBits = FeatureBits::from_bits(
@@ -300,6 +306,7 @@ impl Connection {
 /// # Errors
 ///
 /// Returns only redaction-safe, static failure categories.
+#[allow(clippy::too_many_lines)]
 pub fn run() -> Result<(), ServiceError> {
     let listen_pid = env::var("LISTEN_PID").map_err(|_| ServiceError::Activation)?;
     let listen_fds = env::var("LISTEN_FDS").map_err(|_| ServiceError::Activation)?;
@@ -328,8 +335,12 @@ pub fn run() -> Result<(), ServiceError> {
     let mut connection: Option<Connection> = None;
     let mut receive_buffer = vec![0_u8; MAX_PACKET_LENGTH];
 
+    let mut session_signalled = false;
+
     loop {
-        if connection.is_some() && last_session_check.elapsed() >= SESSION_REVALIDATE_INTERVAL {
+        if connection.is_some()
+            && (session_signalled || last_session_check.elapsed() >= SESSION_REVALIDATE_INTERVAL)
+        {
             last_session_check = Instant::now();
             if !matches!(session.refresh(), Ok(SessionRevalidation::Retained)) {
                 revoke(
@@ -396,9 +407,17 @@ pub fn run() -> Result<(), ServiceError> {
             last_session_check = Instant::now();
         }
 
-        let ready = wait_for_service_events(&digitizer, &function, connection.as_ref())?;
+        let ready = wait_for_service_events(
+            &digitizer,
+            &function,
+            connection.as_ref(),
+            &listener,
+            &mut session,
+            last_session_check,
+        )?;
+        session_signalled = connection.is_some() && ready.aux;
         process_input(
-            ready,
+            ready.inputs,
             &mut digitizer,
             &mut function,
             &mut input_state,
@@ -409,22 +428,59 @@ pub fn run() -> Result<(), ServiceError> {
     }
 }
 
+/// Sleeps until hardware input, renderer socket readiness, or the auxiliary
+/// source: the listening socket while no renderer is connected, the sd-login
+/// seat monitor while one is. No fixed-rate polling while idle.
 fn wait_for_service_events(
     digitizer: &TouchBarDigitizer,
     function: &TouchBarFnInput,
     connection: Option<&Connection>,
-) -> Result<ReadyInputs, ServiceError> {
+    listener: &SystemdSeqPacketListener,
+    session: &mut TouchBarSessionWatch,
+    last_session_check: Instant,
+) -> Result<ReadyEvents, ServiceError> {
     let client = connection.map(|active| {
         (
             active.descriptor.as_fd(),
             client_interest(active.control.is_some(), active.input.is_some()),
         )
     });
-    match wait_events(digitizer, function, client, INPUT_WAIT_MS)
+    let (aux, timeout_ms) = if connection.is_some() {
+        let until_check = SESSION_REVALIDATE_INTERVAL.saturating_sub(last_session_check.elapsed());
+        let until_check_ms = u32::try_from(until_check.as_millis())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        match session.poll_source() {
+            Ok(source) => {
+                let timeout_ms = if source.timeout_monotonic_usec().is_some() {
+                    until_check_ms.min(SESSION_MONITOR_FALLBACK_MS)
+                } else {
+                    until_check_ms
+                };
+                let aux = Some((source.descriptor(), source.events()));
+                return wait(digitizer, function, client, aux, timeout_ms);
+            }
+            // The next revalidation reports the revoked admission.
+            Err(_) => (None, SESSION_MONITOR_FALLBACK_MS),
+        }
+    } else {
+        (Some((listener.descriptor(), POLL_READABLE)), IDLE_WAIT_MS)
+    };
+    wait(digitizer, function, client, aux, timeout_ms)
+}
+
+fn wait(
+    digitizer: &TouchBarDigitizer,
+    function: &TouchBarFnInput,
+    client: Option<(std::os::fd::BorrowedFd<'_>, ClientInterest)>,
+    aux: Option<(std::os::fd::BorrowedFd<'_>, i32)>,
+    timeout_ms: u32,
+) -> Result<ReadyEvents, ServiceError> {
+    match wait_events(digitizer, function, client, aux, timeout_ms)
         .map_err(|_| ServiceError::Input)?
     {
-        EventWait::Ready(events) => Ok(events.inputs),
-        EventWait::Idle => Ok(ReadyInputs::default()),
+        EventWait::Ready(events) => Ok(events),
+        EventWait::Idle => Ok(ReadyEvents::default()),
     }
 }
 

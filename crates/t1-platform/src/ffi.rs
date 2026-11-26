@@ -425,11 +425,13 @@ unsafe extern "C" {
         ready_inputs: *mut u32,
     ) -> c_int;
     #[cfg(feature = "touchbar-io")]
-    fn t1_touchbar_wait_events(
+    fn t1_touchbar_wait_events_aux(
         digitizer_descriptor: c_int,
         fn_descriptor: c_int,
         client_descriptor: c_int,
         client_interest: u32,
+        aux_descriptor: c_int,
+        aux_events: c_int,
         timeout_ms: u32,
         ready_events: *mut u32,
     ) -> c_int;
@@ -1789,17 +1791,21 @@ pub(super) fn wait_touchbar_events(
     function: RawFd,
     client: RawFd,
     client_interest: u32,
+    aux: RawFd,
+    aux_events: c_int,
     timeout_ms: u32,
 ) -> (c_int, u32) {
     let mut ready = 0;
     // SAFETY: all borrowed descriptors remain open and `ready` remains
     // writable for the call. The native boundary retains no descriptor.
     let status = unsafe {
-        t1_touchbar_wait_events(
+        t1_touchbar_wait_events_aux(
             digitizer,
             function,
             client,
             client_interest,
+            aux,
+            aux_events,
             timeout_ms,
             &raw mut ready,
         )

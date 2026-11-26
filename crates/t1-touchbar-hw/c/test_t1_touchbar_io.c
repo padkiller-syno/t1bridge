@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <linux/input.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -238,6 +239,56 @@ static void test_combined_event_poll(void)
 	EXPECT_TRUE(close(fn[0]) == 0);
 }
 
+static void test_auxiliary_event_poll(void)
+{
+	int digitizer[2];
+	int fn[2];
+	int aux[2];
+	uint32_t ready = UINT32_MAX;
+	uint8_t byte = 0x5a;
+
+	EXPECT_TRUE(pipe2(digitizer, O_CLOEXEC | O_NONBLOCK) == 0);
+	EXPECT_TRUE(pipe2(fn, O_CLOEXEC | O_NONBLOCK) == 0);
+	EXPECT_TRUE(pipe2(aux, O_CLOEXEC | O_NONBLOCK) == 0);
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_IDLE);
+	EXPECT_TRUE(ready == 0);
+	write_complete(aux[1], &byte, sizeof(byte));
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_OK);
+	EXPECT_TRUE(ready == T1_TOUCHBAR_AUX_READY);
+	write_complete(digitizer[1], &byte, sizeof(byte));
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_OK);
+	EXPECT_TRUE(ready == (T1_TOUCHBAR_INPUT_DIGITIZER_READY |
+			      T1_TOUCHBAR_AUX_READY));
+	EXPECT_TRUE(read(aux[0], &byte, sizeof(byte)) == 1);
+	EXPECT_TRUE(read(digitizer[0], &byte, sizeof(byte)) == 1);
+	/* the auxiliary slot is independent of the client slot */
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_IDLE);
+	EXPECT_TRUE(close(aux[1]) == 0);
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_OK);
+	EXPECT_TRUE(ready == T1_TOUCHBAR_AUX_READY);
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, aux[0], 0, 0,
+			    &ready) == T1_TOUCHBAR_IO_ERROR_ARGUMENT);
+	EXPECT_TRUE(t1_touchbar_wait_events_aux(
+			    digitizer[0], fn[0], -1, 0, -1, POLLIN, 0,
+			    &ready) == T1_TOUCHBAR_IO_ERROR_ARGUMENT);
+	EXPECT_TRUE(close(aux[0]) == 0);
+	EXPECT_TRUE(close(digitizer[0]) == 0);
+	EXPECT_TRUE(close(digitizer[1]) == 0);
+	EXPECT_TRUE(close(fn[0]) == 0);
+	EXPECT_TRUE(close(fn[1]) == 0);
+}
+
 static struct input_event input_event(uint16_t type, uint16_t code, int value)
 {
 	struct input_event event;
@@ -387,6 +438,7 @@ int main(void)
 	test_poll_and_digitizer_reports();
 	test_combined_input_poll();
 	test_combined_event_poll();
+	test_auxiliary_event_poll();
 	test_fn_edges();
 	test_uinput_key_allowlist();
 	test_tracked_keys_are_released_during_cleanup();

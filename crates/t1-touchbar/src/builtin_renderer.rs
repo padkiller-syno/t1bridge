@@ -22,9 +22,9 @@ use crate::desktop_provider::{
     DesktopAction, DesktopCapabilities, DesktopProvider, DesktopState, OutputKind,
 };
 use crate::framebuffer::Xrgb8888Frame;
-use crate::stock_art::AppIcon;
 use crate::gesture::{DisplayContact, GestureEngine, GestureSettings};
 use crate::overlay_state::{OverlayState, OverlayWatcher};
+use crate::stock_art::AppIcon;
 use crate::stock_slice::{
     AudioOutput, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
     StockLevels,
@@ -425,6 +425,8 @@ struct RendererSession {
     now: Duration,
     input: InputInterpreter,
     frame: RendererFrame,
+    /// Pixels of the last frame handed to the service (empty: next one is full).
+    presented: Vec<u8>,
     registered: bool,
     dirty: bool,
     in_flight: Option<InFlightFrame>,
@@ -494,6 +496,7 @@ impl RendererSession {
             input,
             frame,
             registered: false,
+            presented: Vec::new(),
             dirty: true,
             in_flight: None,
             next_frame_id: FIRST_FRAME_ID,
@@ -589,6 +592,7 @@ impl RendererSession {
         match pending {
             PendingRequest::Register if !self.registered => {
                 self.registered = true;
+                self.presented.clear();
                 self.submit_if_ready(connection)
             }
             PendingRequest::Submit { frame_id } => {
@@ -727,8 +731,11 @@ impl RendererSession {
         }
         match action {
             StockAction::StepDisplayBrightness(direction) => {
-                self.levels.display_brightness =
-                    step_level(self.levels.display_brightness, direction, BRIGHTNESS_STEP_PERCENT);
+                self.levels.display_brightness = step_level(
+                    self.levels.display_brightness,
+                    direction,
+                    BRIGHTNESS_STEP_PERCENT,
+                );
                 self.hold_local_levels();
                 let feedback = self
                     .desktop_state
@@ -742,8 +749,11 @@ impl RendererSession {
                 )
             }
             StockAction::StepKeyboardBacklight(direction) => {
-                self.levels.keyboard_backlight =
-                    step_level(self.levels.keyboard_backlight, direction, BRIGHTNESS_STEP_PERCENT);
+                self.levels.keyboard_backlight = step_level(
+                    self.levels.keyboard_backlight,
+                    direction,
+                    BRIGHTNESS_STEP_PERCENT,
+                );
                 self.hold_local_levels();
                 let feedback = self
                     .desktop_state
@@ -922,6 +932,19 @@ impl RendererSession {
             return Ok(());
         }
         self.render()?;
+        // Unchanged pixels (a sample that moves no pixel, an equal redraw) are
+        // not sent: no copy to the panel, no USB transfer.
+        let Some(damage) = frame_damage(
+            &self.presented,
+            self.frame.as_mut_slice(),
+            self.stride,
+            self.dimensions,
+        ) else {
+            self.dirty = false;
+            return Ok(());
+        };
+        self.presented.clear();
+        self.presented.extend_from_slice(self.frame.as_mut_slice());
         let frame_id = self.take_frame_id();
         let request_id = self.allocate_request(PendingRequest::Submit { frame_id })?;
         let message = Envelope {
@@ -929,7 +952,7 @@ impl RendererSession {
             message: ClientMessage::SubmitFrame(SubmitFrame {
                 buffer_id: BUFFER_ID,
                 frame_id,
-                damage: Vec::new(),
+                damage,
             }),
         };
         if let Err(error) = connection.send_request(&message, Some(self.dimensions), None) {
@@ -949,7 +972,9 @@ impl RendererSession {
             self.frame.as_mut_slice().fill(0);
             return Ok(());
         }
-        let touch_view = (self.overlay_opacity > 0).then(|| self.touch_view()).flatten();
+        let touch_view = (self.overlay_opacity > 0)
+            .then(|| self.touch_view())
+            .flatten();
         let call_seconds = self.call_seconds(self.now);
         let mut frame = Xrgb8888Frame::new(
             self.dimensions.width(),
@@ -1304,8 +1329,11 @@ impl RendererSession {
         let page = self.stock.page();
         if self.input.is_idle() {
             if self.levels.call.is_some() {
-                let replaceable = matches!(page, Page::Main | Page::Volume | Page::Lights | Page::System | Page::Power)
-                    && !(page != Page::Main && now.saturating_sub(self.page_touched_at) < PAGE_TIMEOUT);
+                let replaceable = matches!(
+                    page,
+                    Page::Main | Page::Volume | Page::Lights | Page::System | Page::Power
+                ) && !(page != Page::Main
+                    && now.saturating_sub(self.page_touched_at) < PAGE_TIMEOUT);
                 if !self.call_dismissed && replaceable {
                     self.set_page(Page::Call);
                 }
@@ -1323,8 +1351,9 @@ impl RendererSession {
     }
 
     fn call_seconds(&self, now: Duration) -> u32 {
-        self.call_started_at
-            .map_or(0, |start| u32::try_from(now.saturating_sub(start).as_secs()).unwrap_or(u32::MAX))
+        self.call_started_at.map_or(0, |start| {
+            u32::try_from(now.saturating_sub(start).as_secs()).unwrap_or(u32::MAX)
+        })
     }
 
     /// Records the start and end of a call from a desktop state.
@@ -1560,7 +1589,10 @@ fn draw_touch_context(
     let dots_width = u32::from(tries) * (dot + TOUCH_DOT_GAP);
     let mut text_right = panel.x + panel.width;
     if live && tries > 0 && dots_width < panel.width {
-        let mask: Vec<u8> = crate::stock_art::rounded_dot(dot).iter().map(|a| fade(*a)).collect();
+        let mask: Vec<u8> = crate::stock_art::rounded_dot(dot)
+            .iter()
+            .map(|a| fade(*a))
+            .collect();
         for index in 0..tries {
             let used = index >= tries.saturating_sub(view.misses);
             let color = match (used, view.state) {
@@ -1570,7 +1602,8 @@ fn draw_touch_context(
             };
             frame.blend_mask(
                 Rectangle {
-                    x: panel.x + panel.width - dots_width + u32::from(index) * (dot + TOUCH_DOT_GAP),
+                    x: panel.x + panel.width - dots_width
+                        + u32::from(index) * (dot + TOUCH_DOT_GAP),
                     y: (panel.height - dot) / 2,
                     width: dot,
                     height: dot,
@@ -1660,7 +1693,11 @@ fn load_touch_context() -> Option<TouchIdContext> {
         match line.split_once('=') {
             Some(("ts", value)) => context.timestamp = value.parse().ok()?,
             Some(("label", value)) => {
-                context.label = value.chars().filter(|ch| !ch.is_control()).take(200).collect();
+                context.label = value
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(200)
+                    .collect();
             }
             Some(("tries", value)) => context.tries = value.parse::<u8>().ok()?.min(10),
             Some(("timeout", value)) => {
@@ -1684,7 +1721,9 @@ fn app_icon_dir() -> Option<std::path::PathBuf> {
     }
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cache")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cache"))
+        })?;
     Some(cache.join("t1bridge/apps"))
 }
 
@@ -1949,7 +1988,9 @@ impl InputInterpreter {
             };
             if let Some(contact) = dragged {
                 if let Some(action) = self.stock.drag_action_at(contact, self.fn_pressed) {
-                    actions.retain(|queued| std::mem::discriminant(queued) != std::mem::discriminant(&action));
+                    actions.retain(|queued| {
+                        std::mem::discriminant(queued) != std::mem::discriminant(&action)
+                    });
                     actions.push(action);
                 }
                 continue;
@@ -1974,9 +2015,9 @@ impl InputInterpreter {
                     | StockAction::StepVolume(_)
             );
             let bounce = debounced
-                && self
-                    .last_tap
-                    .is_some_and(|(last, at)| last == action && now.saturating_sub(at) < TAP_BOUNCE);
+                && self.last_tap.is_some_and(|(last, at)| {
+                    last == action && now.saturating_sub(at) < TAP_BOUNCE
+                });
             self.last_tap = Some((action, now));
             if bounce {
                 continue;
@@ -2073,6 +2114,49 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleFullCharge
         | StockAction::SetTheme(_) => return None,
     })
+}
+
+/// Damage of `current` against the previously presented pixels: `None` when
+/// nothing changed, an empty list (whole display) without a previous frame,
+/// otherwise the one rectangle bounding every changed pixel.
+fn frame_damage(
+    presented: &[u8],
+    current: &[u8],
+    stride: u32,
+    dimensions: DisplayDimensions,
+) -> Option<Vec<t1_touchbar_hw::frame_state::DamageRectangle>> {
+    const PIXEL: usize = 4;
+    if presented.len() != current.len() {
+        return Some(Vec::new());
+    }
+    let stride = usize::try_from(stride).ok()?;
+    let width = usize::try_from(dimensions.width()).ok()?;
+    let height = usize::try_from(dimensions.height()).ok()?;
+    let row = |y: usize| y * stride..y * stride + width * PIXEL;
+    let changed = |y: usize| presented[row(y)] != current[row(y)];
+    let top = (0..height).find(|&y| changed(y))?;
+    let bottom = (top..height).rev().find(|&y| changed(y)).unwrap_or(top);
+    let (mut left, mut right) = (width, 0);
+    for y in top..=bottom {
+        let (old, new) = (&presented[row(y)], &current[row(y)]);
+        if let Some(x) = (0..left).find(|&x| old[x * PIXEL..][..PIXEL] != new[x * PIXEL..][..PIXEL])
+        {
+            left = x;
+        }
+        if let Some(x) = (right..width)
+            .rev()
+            .find(|&x| old[x * PIXEL..][..PIXEL] != new[x * PIXEL..][..PIXEL])
+        {
+            right = x;
+        }
+    }
+    let to_u32 = |value: usize| u32::try_from(value).ok();
+    Some(vec![t1_touchbar_hw::frame_state::DamageRectangle {
+        x: to_u32(left)?,
+        y: to_u32(top)?,
+        width: to_u32(right.max(left) - left + 1)?,
+        height: to_u32(bottom - top + 1)?,
+    }])
 }
 
 #[cfg(test)]
@@ -2301,13 +2385,21 @@ mod tests {
             ..DesktopState::default()
         };
         session.set_desktop_state(first).expect("first state");
-        assert!(!session.stock.capabilities_contain(StockCapabilities::FULL_CHARGE));
+        assert!(
+            !session
+                .stock
+                .capabilities_contain(StockCapabilities::FULL_CHARGE)
+        );
         let later = DesktopState {
             full_charge: Some(false),
             ..first
         };
         session.set_desktop_state(later).expect("later state");
-        assert!(session.stock.capabilities_contain(StockCapabilities::FULL_CHARGE));
+        assert!(
+            session
+                .stock
+                .capabilities_contain(StockCapabilities::FULL_CHARGE)
+        );
     }
 
     #[test]
@@ -2785,19 +2877,58 @@ mod tests {
     }
 
     #[test]
+    fn only_changed_pixels_are_sent_and_identical_frames_are_skipped() {
+        let dimensions = dimensions();
+        // stride wider than the row: padding bytes never count as damage
+        let stride = 130 * 4 + 8;
+        let previous = vec![0_u8; stride as usize * 20];
+        assert_eq!(frame_damage(&[], &previous, stride, dimensions), Some(Vec::new()));
+        assert_eq!(frame_damage(&previous, &previous, stride, dimensions), None);
+        let mut padded = previous.clone();
+        padded[130 * 4] = 1;
+        assert_eq!(frame_damage(&previous, &padded, stride, dimensions), None);
+        let mut current = previous.clone();
+        let pixel = |x: usize, y: usize| y * stride as usize + x * 4;
+        current[pixel(7, 3) + 2] = 9;
+        current[pixel(2, 11)] = 9;
+        current[pixel(40, 5) + 1] = 9;
+        assert_eq!(
+            frame_damage(&previous, &current, stride, dimensions),
+            Some(vec![t1_touchbar_hw::frame_state::DamageRectangle {
+                x: 2,
+                y: 3,
+                width: 39,
+                height: 9,
+            }])
+        );
+    }
+
+    #[test]
     fn bouncing_contacts_of_one_press_toggle_once_but_function_keys_repeat() {
         let dimensions = dimensions();
-        let stock = StockBar::new(dimensions.width(), dimensions.height(), StockCapabilities::AUDIO).unwrap();
+        let stock = StockBar::new(
+            dimensions.width(),
+            dimensions.height(),
+            StockCapabilities::AUDIO,
+        )
+        .unwrap();
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
-        let tap = |interpreter: &mut InputInterpreter, id: u8, at_ms: u64, x: u32, fn_pressed: bool| {
-            interpreter
-                .ingest(&input(at_ms * 1_000_000, fn_pressed, vec![contact(id, x, 10)]), None)
-                .expect("press");
-            interpreter
-                .ingest(&input((at_ms + 40) * 1_000_000, fn_pressed, Vec::new()), None)
-                .expect("release")
-                .actions
-        };
+        let tap =
+            |interpreter: &mut InputInterpreter, id: u8, at_ms: u64, x: u32, fn_pressed: bool| {
+                interpreter
+                    .ingest(
+                        &input(at_ms * 1_000_000, fn_pressed, vec![contact(id, x, 10)]),
+                        None,
+                    )
+                    .expect("press");
+                interpreter
+                    .ingest(
+                        &input((at_ms + 40) * 1_000_000, fn_pressed, Vec::new()),
+                        None,
+                    )
+                    .expect("release")
+                    .actions
+            };
         // mute key (native 1 542..1 682 → 92..100 of 130): one finger seen as three contacts, then a new press
         let mut mutes = 0;
         for (id, at_ms) in [(1, 0), (2, 120), (3, 260), (4, 900)] {
@@ -2808,8 +2939,14 @@ mod tests {
         }
         assert_eq!(mutes, 2);
         // F1 twice in a row stays two key presses
-        assert_eq!(tap(&mut interpreter, 5, 2_000, 15, true), [StockAction::Function(FunctionKey::F1)]);
-        assert_eq!(tap(&mut interpreter, 6, 2_100, 15, true), [StockAction::Function(FunctionKey::F1)]);
+        assert_eq!(
+            tap(&mut interpreter, 5, 2_000, 15, true),
+            [StockAction::Function(FunctionKey::F1)]
+        );
+        assert_eq!(
+            tap(&mut interpreter, 6, 2_100, 15, true),
+            [StockAction::Function(FunctionKey::F1)]
+        );
     }
 
     #[test]
@@ -2950,7 +3087,10 @@ mod tests {
         interpreter
             .ingest_at(&input(1, false, vec![held]), None, Duration::ZERO)
             .unwrap();
-        assert_eq!(interpreter.pressed(), Some(StockAction::OpenPage(Page::Lights)));
+        assert_eq!(
+            interpreter.pressed(),
+            Some(StockAction::OpenPage(Page::Lights))
+        );
         assert_eq!(interpreter.take_repeat(HOLD_REPEAT_DELAY), None);
         assert_eq!(
             interpreter.take_repeat(HOLD_REPEAT_DELAY + HOLD_REPEAT_INTERVAL),

@@ -15,6 +15,9 @@ const DIGITIZER_READY: u32 = 1;
 const FN_READY: u32 = 2;
 const CLIENT_READABLE: u32 = 4;
 const CLIENT_WRITABLE: u32 = 8;
+const AUX_READY: u32 = 16;
+/// Native `POLLIN` mask for an auxiliary descriptor passed to [`wait_events`].
+pub const POLL_READABLE: i32 = 0x001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchBarIoError {
@@ -236,6 +239,8 @@ pub struct ReadyEvents {
     pub inputs: ReadyInputs,
     pub client_readable: bool,
     pub client_writable: bool,
+    /// The optional auxiliary descriptor is ready, errored or hung up.
+    pub aux: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,18 +276,25 @@ pub fn wait_inputs(
     }
 }
 
-/// Waits for hardware input and optional renderer socket readiness together.
+/// Waits for hardware input, optional renderer socket readiness and one
+/// optional auxiliary descriptor (with its native `poll(2)` event mask, such as
+/// a listening socket or an sd-login monitor) together.
 ///
 /// # Errors
 ///
 /// Returns [`TouchBarIoError`] if polling fails, a hardware device closes, or
-/// the optional client has no requested readiness interest.
+/// the optional client or auxiliary descriptor has no requested interest.
 pub fn wait_events(
     digitizer: &TouchBarDigitizer,
     function: &TouchBarFnInput,
     client: Option<(BorrowedFd<'_>, ClientInterest)>,
+    aux: Option<(BorrowedFd<'_>, i32)>,
     timeout_ms: u32,
 ) -> Result<EventWait, TouchBarIoError> {
+    let (aux_descriptor, aux_events) = match aux {
+        Some((descriptor, events)) => (descriptor.as_raw_fd(), events),
+        None => (-1, 0),
+    };
     let (client_descriptor, client_interest) = match client {
         Some((descriptor, interest)) => {
             let mut bits = 0;
@@ -301,12 +313,19 @@ pub fn wait_events(
         function.descriptor.as_raw_fd(),
         client_descriptor,
         client_interest,
+        aux_descriptor,
+        aux_events,
         timeout_ms,
     );
     match NativeStatus::from_status(status)? {
         NativeStatus::Complete
             if ready != 0
-                && ready & !(DIGITIZER_READY | FN_READY | CLIENT_READABLE | CLIENT_WRITABLE)
+                && ready
+                    & !(DIGITIZER_READY
+                        | FN_READY
+                        | CLIENT_READABLE
+                        | CLIENT_WRITABLE
+                        | AUX_READY)
                     == 0 =>
         {
             Ok(EventWait::Ready(ReadyEvents {
@@ -316,6 +335,7 @@ pub fn wait_events(
                 },
                 client_readable: ready & CLIENT_READABLE != 0,
                 client_writable: ready & CLIENT_WRITABLE != 0,
+                aux: ready & AUX_READY != 0,
             }))
         }
         NativeStatus::Complete | NativeStatus::Resync => Err(TouchBarIoError::Unknown),

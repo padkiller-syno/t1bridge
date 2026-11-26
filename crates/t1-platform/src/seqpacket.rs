@@ -277,6 +277,12 @@ impl SystemdSeqPacketListener {
         Ok(ready)
     }
 
+    /// Borrows the listening descriptor so callers can wait for a client.
+    #[must_use]
+    pub fn descriptor(&self) -> BorrowedFd<'_> {
+        self.descriptor.as_fd()
+    }
+
     /// Borrows the validated listener for nonblocking acceptance.
     #[must_use]
     pub fn listener(&self) -> SeqPacketListener<'_> {

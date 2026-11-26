@@ -28,6 +28,7 @@ enum t1_touchbar_io_status t1_touchbar_wait_readable(
 #define T1_TOUCHBAR_INPUT_FN_READY UINT32_C(2)
 #define T1_TOUCHBAR_CLIENT_READABLE UINT32_C(4)
 #define T1_TOUCHBAR_CLIENT_WRITABLE UINT32_C(8)
+#define T1_TOUCHBAR_AUX_READY UINT32_C(16)
 
 /* Polls both input sources together without reading either one. */
 enum t1_touchbar_io_status t1_touchbar_wait_inputs(
@@ -39,6 +40,14 @@ enum t1_touchbar_io_status t1_touchbar_wait_events(
 	int digitizer_descriptor, int fn_descriptor, int client_descriptor,
 	uint32_t client_interest, unsigned int timeout_ms,
 	uint32_t *ready_events);
+
+/* Same, plus one optional auxiliary descriptor (-1 with zero events when
+ * absent), such as a listening socket or an sd-login monitor. Its readiness,
+ * error or hangup is reported as T1_TOUCHBAR_AUX_READY. */
+enum t1_touchbar_io_status t1_touchbar_wait_events_aux(
+	int digitizer_descriptor, int fn_descriptor, int client_descriptor,
+	uint32_t client_interest, int aux_descriptor, int aux_events,
+	unsigned int timeout_ms, uint32_t *ready_events);
 
 /* Returns one of the fixed, payload-free status descriptions. */
 const char *t1_touchbar_io_status_name(enum t1_touchbar_io_status status);
