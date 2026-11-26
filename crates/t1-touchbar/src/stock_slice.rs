@@ -491,11 +491,11 @@ const LIGHTS_PAGE: [Slot; 6] = [
 /// The battery and Radeon readings open the energy page.
 const SYSTEM_PAGE: [Slot; 6] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::CpuGraph, 278, 808, 1),
-    slot(Item::Thermal, 1_102, 300, 2),
-    slot(Item::Memory, 1_418, 240, 3),
-    slot(Item::BatteryInfo, 1_674, 290, 4),
-    slot(Item::Gpu, 1_980, 190, 5),
+    slot(Item::CpuGraph, 278, 678, 1),
+    slot(Item::Thermal, 972, 300, 2),
+    slot(Item::Memory, 1_288, 240, 3),
+    slot(Item::BatteryInfo, 1_544, 290, 4),
+    slot(Item::Gpu, 1_850, 320, 5),
 ];
 
 /// Battery, Radeon, then the three power profiles (the Radeon level follows the
@@ -1169,11 +1169,7 @@ impl StockBar {
                 self.draw_icon_and_label(frame, bounds, symbol, text, color)?;
             }
             Item::Gpu => {
-                let level = system.gpu_level.as_deref().unwrap_or("–");
-                let text = system.gpu_deciwatts.map_or_else(
-                    || format!("GPU {level}"),
-                    |deciwatts| format!("{level} · {} W", tenths(deciwatts)),
-                );
+                let text = gpu_text(system, self.page);
                 stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
             Item::Profile(profile) => {
@@ -1696,6 +1692,28 @@ fn tenths(value: u32) -> String {
     format!("{},{}", value / 10, value % 10)
 }
 
+/// Radeon tile: load, temperature and power on the system page; level and
+/// power on the energy page (where the level follows the chosen profile).
+fn gpu_text(system: &SystemInfo, page: Page) -> String {
+    let watts = system.gpu_deciwatts.map(|deciwatts| format!("{} W", tenths(deciwatts)));
+    let parts: Vec<String> = if matches!(page, Page::System) {
+        [
+            system.gpu_busy_percent.map(|percent| format!("GPU {percent} %")),
+            system.gpu_temperature_c.map(|celsius| format!("{celsius}°")),
+            watts,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        [Some(system.gpu_level.clone().unwrap_or_else(|| "GPU".to_owned())), watts]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    if parts.is_empty() { "GPU –".to_owned() } else { parts.join(" · ") }
+}
+
 /// MiB as gigabytes with one decimal, French style.
 fn gigabytes(mib: u32) -> String {
     tenths((mib * 10 + 512) / 1_024)
@@ -1985,6 +2003,8 @@ mod tests {
         });
         system.gpu_level = Some("low".to_owned());
         system.gpu_deciwatts = Some(70);
+        system.gpu_temperature_c = Some(64);
+        system.gpu_busy_percent = Some(81);
         for (name, page) in [
             ("main", Page::Main),
             ("volume", Page::Volume),

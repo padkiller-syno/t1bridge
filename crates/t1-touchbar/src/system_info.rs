@@ -1,6 +1,6 @@
 //! System readings for the Touch Bar system meter and page: CPU load (with a
 //! short history), CPU package temperature, fan speed, memory, battery and the
-//! Radeon power level. Everything is read straight from `/proc` and `/sys`
+//! Radeon power level, power, temperature and load. Everything is read straight from `/proc` and `/sys`
 //! once per second by the renderer: no helper process is spawned.
 
 use std::collections::VecDeque;
@@ -34,6 +34,10 @@ pub struct SystemInfo {
     pub gpu_level: Option<String>,
     /// Radeon power in tenths of a watt.
     pub gpu_deciwatts: Option<u32>,
+    /// Radeon `edge` temperature in °C.
+    pub gpu_temperature_c: Option<u16>,
+    /// Radeon load (`gpu_busy_percent`, 0..=100).
+    pub gpu_busy_percent: Option<u8>,
 }
 
 impl SystemInfo {
@@ -52,6 +56,8 @@ pub struct SystemSampler {
     fan: Option<PathBuf>,
     gpu_power: Option<PathBuf>,
     gpu_level: Option<PathBuf>,
+    gpu_temperature: Option<PathBuf>,
+    gpu_busy: Option<PathBuf>,
     battery: Option<PathBuf>,
     /// Mains supply `online` attribute (`ADP1` on the T1, `macsmc-ac` on the T2).
     mains_online: Option<PathBuf>,
@@ -81,7 +87,10 @@ impl SystemSampler {
                     "macsmc_hwmon" if dir.join("fan1_input").exists() => {
                         sampler.fan = Some(dir.join("fan1_input"));
                     }
-                    "amdgpu" => sampler.gpu_power = Some(dir.join("power1_input")),
+                    "amdgpu" => {
+                        sampler.gpu_power = Some(dir.join("power1_input"));
+                        sampler.gpu_temperature = Some(dir.join("temp1_input"));
+                    }
                     _ => {}
                 }
             }
@@ -97,6 +106,8 @@ impl SystemSampler {
                 let vendor = fs::read_to_string(device.join("vendor")).unwrap_or_default();
                 if vendor.trim() == "0x1002" && level.exists() {
                     sampler.gpu_level = Some(level);
+                    let busy = device.join("gpu_busy_percent");
+                    sampler.gpu_busy = busy.exists().then_some(busy);
                     break;
                 }
             }
@@ -160,6 +171,16 @@ impl SystemSampler {
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())
             .map(|level| level.trim().to_owned());
+        info.gpu_temperature_c = self
+            .gpu_temperature
+            .as_deref()
+            .and_then(read_number)
+            .and_then(|milli| u16::try_from((milli + 500) / 1_000).ok());
+        info.gpu_busy_percent = self
+            .gpu_busy
+            .as_deref()
+            .and_then(read_number)
+            .and_then(|percent| u8::try_from(percent.clamp(0, 100)).ok());
         info.battery = self
             .battery
             .as_deref()
