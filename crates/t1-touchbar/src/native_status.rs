@@ -12,7 +12,8 @@
 //! - GNOME settings (automatic brightness, EasyEffects bypass): read with `gsettings`
 //!   only when the dconf database file changes;
 //! - calls: an application recording from the microphone (its stream), and the
-//!   virtual camera state written by `facetime-auto` in `$XDG_RUNTIME_DIR`.
+//!   virtual camera state written by `facetime-auto` in `$XDG_RUNTIME_DIR`, or,
+//!   without it (T2), the `uvcvideo` module reference count (camera opened).
 //!
 //! On KDE (KWin on the session bus) the GNOME-only sources are replaced: display
 //! power from the internal panel's DRM `dpms` attribute, Night Color from KWin.
@@ -192,12 +193,18 @@ impl NativeStatus {
         PowerProfile::from_name(&String::try_from(value).ok()?)
     }
 
-    /// `facetime-auto` writes `camera` while it feeds the real camera.
+    /// `facetime-auto` writes `camera` while it feeds the real camera (T1).
+    /// Without it (T2: plain UVC camera), the camera is live while a program
+    /// holds a `uvcvideo` device open: each open file takes a module reference.
     fn camera_live(&self) -> bool {
-        self.runtime
+        if let Some(state) = self
+            .runtime
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join("facetime-auto.state")).ok())
-            .is_some_and(|state| state.trim() == "camera")
+        {
+            return state.trim() == "camera";
+        }
+        read_number(std::path::Path::new("/sys/module/uvcvideo/refcnt")).is_some_and(|count| count > 0)
     }
 
     /// Mutter reports the desktop display powered down (`PowerSaveMode` ≠ 0).
