@@ -270,6 +270,7 @@ impl NativeStatus {
             self.player_checked = Some(Instant::now());
         }
         let Some(player) = self.player.clone() else {
+            publish_now_playing(None);
             return false;
         };
         let Some(status) = self
@@ -277,6 +278,7 @@ impl NativeStatus {
             .and_then(|value| String::try_from(value).ok())
         else {
             // player gone: look again on the next poll
+            publish_now_playing(None);
             self.player = None;
             self.player_checked = None;
             return false;
@@ -290,10 +292,13 @@ impl NativeStatus {
             .property(&player, PLAYER_PATH, PLAYER_INTERFACE, "Position")
             .and_then(|value| i64::try_from(value).ok())
             .and_then(|micros| u64::try_from(micros).ok());
-        let length = self
+        let metadata = self
             .property(&player, PLAYER_PATH, PLAYER_INTERFACE, "Metadata")
-            .and_then(|value| HashMap::<String, OwnedValue>::try_from(value).ok())
+            .and_then(|value| HashMap::<String, OwnedValue>::try_from(value).ok());
+        let length = metadata
+            .as_ref()
             .and_then(|metadata| metadata.get("mpris:length").and_then(track_length));
+        publish_now_playing(metadata.as_ref().and_then(track_label));
         if let (Some(position), Some(length)) = (position, length)
             && length > 0
         {
@@ -339,6 +344,39 @@ impl NativeStatus {
             gsettings_flag("org.gnome.settings-daemon.plugins.power", "ambient-enabled");
         self.settings.effects_bypassed = gsettings_flag("com.github.wwmm.easyeffects", "bypass");
     }
+}
+
+/// « Title — Artist » of the current MPRIS player, written by the status thread
+/// (the desktop state crossing threads is `Copy`, so it cannot carry text).
+static NOW_PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
+fn publish_now_playing(label: Option<String>) {
+    if let Ok(mut slot) = NOW_PLAYING.lock() {
+        *slot = label;
+    }
+}
+
+/// Latest track label seen by the native status, if a player has one.
+#[must_use]
+pub fn now_playing() -> Option<String> {
+    NOW_PLAYING.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// `xesam:title`, followed by the first `xesam:artist` when there is one.
+fn track_label(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
+    let title = metadata
+        .get("xesam:title")
+        .and_then(|value| String::try_from(value.try_clone().ok()?).ok())
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty())?;
+    let artist = metadata
+        .get("xesam:artist")
+        .and_then(|value| Vec::<String>::try_from(value.try_clone().ok()?).ok())
+        .and_then(|artists| artists.into_iter().map(|artist| artist.trim().to_owned()).find(|artist| !artist.is_empty()));
+    Some(match artist {
+        Some(artist) => format!("{title} — {artist}"),
+        None => title,
+    })
 }
 
 /// `mpris:length` is an int64 by the specification, but some players send uint64.

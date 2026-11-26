@@ -416,6 +416,7 @@ enum Item {
     Memory,
     BatteryInfo,
     Gpu,
+    Network,
     Profile(PowerProfile),
     FullCharge,
     CallInfo,
@@ -492,13 +493,14 @@ const LIGHTS_PAGE: [Slot; 6] = [
 ];
 
 /// The battery and Radeon readings open the energy page.
-const SYSTEM_PAGE: [Slot; 6] = [
+const SYSTEM_PAGE: [Slot; 7] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::CpuGraph, 278, 678, 1),
-    slot(Item::Thermal, 972, 300, 2),
-    slot(Item::Memory, 1_288, 240, 3),
-    slot(Item::BatteryInfo, 1_544, 290, 4),
-    slot(Item::Gpu, 1_850, 320, 5),
+    slot(Item::CpuGraph, 278, 592, 1),
+    slot(Item::Thermal, 886, 230, 2),
+    slot(Item::Memory, 1_132, 210, 3),
+    slot(Item::Network, 1_358, 270, 4),
+    slot(Item::BatteryInfo, 1_644, 230, 5),
+    slot(Item::Gpu, 1_890, 280, 6),
 ];
 
 /// Battery, Radeon, then the three power profiles (the Radeon level follows the
@@ -821,6 +823,7 @@ impl StockBar {
             | Item::Memory
             | Item::BatteryInfo
             | Item::Gpu
+            | Item::Network
             | Item::CallInfo => {
                 return None;
             }
@@ -1009,6 +1012,19 @@ impl StockBar {
                 let color = if levels.mic_muted == Some(true) { MUTED_LABEL } else { PROGRESS_FILL };
                 self.draw_icon_and_label(frame, bounds, Symbol::Call, &text, color)?;
             }
+            Item::SystemMeter
+                if levels.playing == Some(true) && system.now_playing.is_some() =>
+            {
+                // while a player plays, the meter shows the track (tap: system page as before)
+                let label = system.now_playing.as_deref().unwrap_or_default();
+                let margin = self.scaled_x(14);
+                let inner = Rectangle {
+                    x: bounds.x + margin,
+                    width: bounds.width.saturating_sub(2 * margin).max(1),
+                    ..bounds
+                };
+                self.draw_icon_and_label(frame, inner, Symbol::Play, label, LABEL)?;
+            }
             Item::SystemMeter => {
                 stock_art::draw_symbol(frame, icon_zone, Symbol::Cpu, LABEL)?;
                 let text_width = self.scaled_x(METER_TEXT_ZONE);
@@ -1173,6 +1189,13 @@ impl StockBar {
                     (Symbol::Camera, "Caméra", DIM_LABEL)
                 };
                 self.draw_icon_and_label(frame, bounds, symbol, text, color)?;
+            }
+            Item::Network => {
+                let text = system.network_bytes_per_second.map_or_else(
+                    || "↓ – · ↑ –".to_owned(),
+                    |(received, sent)| format!("↓ {} · ↑ {}", rate_text(received), rate_text(sent)),
+                );
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
             Item::Gpu => {
                 let text = gpu_text(system, self.page);
@@ -1619,6 +1642,7 @@ impl StockBar {
             | Item::Memory
             | Item::BatteryInfo
             | Item::Gpu
+            | Item::Network
             | Item::Profile(_)
             | Item::FullCharge
             | Item::CallInfo
@@ -1718,6 +1742,19 @@ fn gpu_text(system: &SystemInfo, page: Page) -> String {
             .collect()
     };
     if parts.is_empty() { "GPU –".to_owned() } else { parts.join(" · ") }
+}
+
+/// Bytes per second, French decimal units: « 850 o/s », « 34 ko/s », « 1,2 Mo/s », « 12 Mo/s ».
+fn rate_text(bytes_per_second: u64) -> String {
+    match bytes_per_second {
+        0..1_000 => format!("{bytes_per_second} o/s"),
+        1_000..1_000_000 => format!("{} ko/s", (bytes_per_second + 500) / 1_000),
+        1_000_000..10_000_000 => {
+            let tenths = (bytes_per_second + 50_000) / 100_000;
+            format!("{},{} Mo/s", tenths / 10, tenths % 10)
+        }
+        _ => format!("{} Mo/s", (bytes_per_second + 500_000) / 1_000_000),
+    }
 }
 
 /// MiB as gigabytes with one decimal, French style.
@@ -2011,6 +2048,8 @@ mod tests {
         system.gpu_deciwatts = Some(70);
         system.gpu_temperature_c = Some(64);
         system.gpu_busy_percent = Some(81);
+        system.network_bytes_per_second = Some((12_345_678, 345_000));
+        system.now_playing = Some("Bohemian Rhapsody — Queen (Remastered 2011, version longue)".to_owned());
         for (name, page) in [
             ("main", Page::Main),
             ("volume", Page::Volume),
@@ -2031,6 +2070,21 @@ mod tests {
             }
             std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
         }
+        // main page while music plays, no call
+        let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+        let mut frame = Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+        let playing = StockLevels {
+            call: None,
+            ..levels
+        };
+        bar.with_page(Page::Main)
+            .render_page(&mut frame, false, playing, None, &[], &system)
+            .unwrap();
+        let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
+        for chunk in pixels.chunks_exact(4) {
+            ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+        }
+        std::fs::write(format!("{dir}/touchbar-lecture.ppm"), ppm).unwrap();
     }
 
     #[test]

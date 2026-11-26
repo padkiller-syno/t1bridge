@@ -55,6 +55,8 @@ const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
 /// Volume, lights and system pages go back to the main page after this idle time.
 const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// The launcher page goes back to the main page when no application was picked.
+const APPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
@@ -1274,6 +1276,12 @@ impl RendererSession {
         {
             self.set_page(Page::Main);
         }
+        if self.stock.apps_open()
+            && self.input.is_idle()
+            && now.saturating_sub(self.page_touched_at) >= APPS_TIMEOUT
+        {
+            self.set_apps_page(false);
+        }
     }
 
     /// Follows the call reported by the desktop state: opens the call page when it
@@ -1349,6 +1357,7 @@ impl RendererSession {
         let sampler = self.sampler.get_or_insert_with(SystemSampler::discover);
         let before = self.system.clone();
         sampler.sample(&mut self.system);
+        self.system.now_playing = crate::native_status::now_playing();
         self.system_sampled_at = Some(now);
         self.dirty |= self.system != before;
     }

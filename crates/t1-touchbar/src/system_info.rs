@@ -38,6 +38,10 @@ pub struct SystemInfo {
     pub gpu_temperature_c: Option<u16>,
     /// Radeon load (`gpu_busy_percent`, 0..=100).
     pub gpu_busy_percent: Option<u8>,
+    /// Network throughput of the physical interfaces in bytes per second (received, sent).
+    pub network_bytes_per_second: Option<(u64, u64)>,
+    /// « Title — Artist » of the playing track (MPRIS), filled by the renderer.
+    pub now_playing: Option<String>,
 }
 
 impl SystemInfo {
@@ -52,6 +56,8 @@ impl SystemInfo {
 #[derive(Debug, Default)]
 pub struct SystemSampler {
     previous_cpu: Option<CpuTimes>,
+    /// Received and sent bytes at the previous reading, with its time.
+    previous_network: Option<(u64, u64, std::time::Instant)>,
     temperature: Option<PathBuf>,
     fan: Option<PathBuf>,
     gpu_power: Option<PathBuf>,
@@ -185,7 +191,50 @@ impl SystemSampler {
             .battery
             .as_deref()
             .and_then(|dir| read_battery(dir, self.mains_online.as_deref()));
+        self.sample_network(info);
     }
+
+    /// Throughput since the previous reading; the first call only primes the counters.
+    fn sample_network(&mut self, info: &mut SystemInfo) {
+        let Some((received, sent)) = fs::read_to_string("/proc/net/dev")
+            .ok()
+            .map(|text| parse_net_dev(&text, |name| Path::new("/sys/class/net").join(name).join("device").exists()))
+        else {
+            info.network_bytes_per_second = None;
+            return;
+        };
+        let now = std::time::Instant::now();
+        info.network_bytes_per_second = self.previous_network.and_then(|(previous_received, previous_sent, at)| {
+            let millis = u64::try_from(now.duration_since(at).as_millis()).ok().filter(|ms| *ms > 0)?;
+            let rate = |now: u64, before: u64| now.saturating_sub(before) * 1_000 / millis;
+            Some((rate(received, previous_received), rate(sent, previous_sent)))
+        });
+        self.previous_network = Some((received, sent, now));
+    }
+}
+
+/// Sums received and sent bytes of the interfaces `physical` accepts in
+/// `/proc/net/dev`; `t2_ncm` (the link to the T2 chip) and `lo` never count.
+fn parse_net_dev(text: &str, physical: impl Fn(&str) -> bool) -> (u64, u64) {
+    let mut total = (0_u64, 0_u64);
+    for line in text.lines().skip(2) {
+        let Some((name, counters)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name == "lo" || name == "t2_ncm" || !physical(name) {
+            continue;
+        }
+        let fields: Vec<u64> = counters
+            .split_ascii_whitespace()
+            .map(|field| field.parse().unwrap_or(0))
+            .collect();
+        if let (Some(received), Some(sent)) = (fields.first(), fields.get(8)) {
+            total.0 = total.0.saturating_add(*received);
+            total.1 = total.1.saturating_add(*sent);
+        }
+    }
+    total
 }
 
 fn read_number(path: &Path) -> Option<i64> {
@@ -266,6 +315,12 @@ fn parse_meminfo(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_sums_physical_interfaces_without_lo_and_t2_ncm() {
+        let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\nenx01: 1000 9 0 0 0 0 0 0 200 3 0 0 0 0 0 0\nwlp3s0: 30 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\nt2_ncm: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0\ndocker0: 50 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(text, |name| name != "docker0"), (1_030, 207));
+    }
 
     #[test]
     fn cpu_load_comes_from_the_aggregate_line_difference() {
