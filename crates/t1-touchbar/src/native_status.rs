@@ -39,11 +39,13 @@ use zbus::names::InterfaceName;
 use zbus::zvariant::OwnedValue;
 
 use crate::desktop_provider::{DesktopCapabilities, DesktopState, OutputKind};
-use crate::stock_slice::{CallApp, PowerProfile};
+use crate::stock_slice::{CallApp, ColorTheme, PowerProfile};
 
 const DBUS_TIMEOUT: Duration = Duration::from_millis(300);
 const PLAYER_LIST_TTL: Duration = Duration::from_secs(5);
 const AUDIO_RETRY: Duration = Duration::from_secs(2);
+/// KWin's default day colour temperature: below it, night color is warming the screen.
+const KDE_DAY_TEMPERATURE: u32 = 6_500;
 const DISPLAY_BACKLIGHT: &str = "/sys/class/backlight/gmux_backlight";
 const KEYBOARD_BACKLIGHT: &str = "/sys/class/leds/spi::kbd_backlight";
 const LED_CLASS: &str = "/sys/class/leds";
@@ -91,6 +93,9 @@ pub struct NativeStatus {
     kde: Option<bool>,
     /// Battery `charge_control_end_threshold` (T2: SMC charge limit), if any.
     charge_limit: Option<PathBuf>,
+    /// `kdeglobals`, read again only when written: colour theme of KDE.
+    kdeglobals: PathBuf,
+    theme: (Option<SystemTime>, Option<ColorTheme>),
 }
 
 impl NativeStatus {
@@ -129,6 +134,8 @@ impl NativeStatus {
             panel_dpms: panel_dpms_path(),
             kde: None,
             charge_limit: charge_limit_path(),
+            kdeglobals: config.join("kdeglobals"),
+            theme: (None, None),
         })
     }
 
@@ -171,6 +178,7 @@ impl NativeStatus {
                 .as_deref()
                 .and_then(read_number)
                 .map(|limit| limit == 0 || limit >= 100),
+            theme: self.theme(),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -239,7 +247,19 @@ impl NativeStatus {
                 )
                 .and_then(|value| bool::try_from(value).ok())
             };
-            return flag("enabled").unwrap_or(false) && !flag("inhibited").unwrap_or(false);
+            // Lit while the screen is (or is turning) warm: target below the day temperature. In the
+            // schedule mode (KWin 6.6 « DarkLight ») night color is `enabled` all day long without
+            // any visible effect, and `running` stays true for the seconds of the fade back to day.
+            let warm = self
+                .property(
+                    "org.kde.KWin.NightLight",
+                    "/org/kde/KWin/NightLight",
+                    "org.kde.KWin.NightLight",
+                    "targetTemperature",
+                )
+                .and_then(|value| u32::try_from(value).ok())
+                .is_some_and(|kelvin| kelvin < KDE_DAY_TEMPERATURE);
+            return warm && !flag("inhibited").unwrap_or(false);
         }
         self.property(
             "org.gnome.SettingsDaemon.Color",
@@ -331,6 +351,20 @@ impl NativeStatus {
         self.kde.unwrap_or(false)
     }
 
+    /// KDE colour theme from `kdeglobals` (`[KDE]` `AutomaticLookAndFeel`, `LookAndFeelPackage`),
+    /// read again only when the file was written; `None` outside KDE.
+    fn theme(&mut self) -> Option<ColorTheme> {
+        if !self.kde() {
+            return None;
+        }
+        let stamp = std::fs::metadata(&self.kdeglobals).and_then(|meta| meta.modified()).ok()?;
+        if self.theme.0 != Some(stamp) {
+            let text = std::fs::read_to_string(&self.kdeglobals).ok()?;
+            self.theme = (Some(stamp), Some(theme_from_kdeglobals(&text)));
+        }
+        self.theme.1
+    }
+
     /// Re-reads the GNOME settings only when the dconf database was written
     /// (once only if there is no dconf database).
     fn refresh_settings(&mut self) {
@@ -343,6 +377,31 @@ impl NativeStatus {
         self.settings.auto_brightness =
             gsettings_flag("org.gnome.settings-daemon.plugins.power", "ambient-enabled");
         self.settings.effects_bypassed = gsettings_flag("com.github.wwmm.easyeffects", "bypass");
+    }
+}
+
+/// Colour theme of a `kdeglobals` file: automatic switching first, then the
+/// global theme package (« …dark… » = dark, anything else = light).
+fn theme_from_kdeglobals(text: &str) -> ColorTheme {
+    let mut in_kde = false;
+    let (mut automatic, mut package) = (false, String::new());
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_kde = line == "[KDE]";
+        } else if in_kde {
+            match line.split_once('=') {
+                Some(("AutomaticLookAndFeel", value)) => automatic = value.trim() == "true",
+                Some(("LookAndFeelPackage", value)) => package = value.trim().to_ascii_lowercase(),
+                _ => {}
+            }
+        }
+    }
+    if automatic {
+        ColorTheme::Auto
+    } else if package.contains("dark") {
+        ColorTheme::Dark
+    } else {
+        ColorTheme::Light
     }
 }
 
@@ -693,6 +752,16 @@ fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kde_theme_follows_automatic_switching_then_the_package() {
+        use super::theme_from_kdeglobals as theme;
+        assert_eq!(theme("[KDE]\nAutomaticLookAndFeel=true\nLookAndFeelPackage=org.kubuntudark.desktop\n"), ColorTheme::Auto);
+        assert_eq!(theme("[KDE]\nLookAndFeelPackage=org.kubuntudark.desktop\n"), ColorTheme::Dark);
+        assert_eq!(theme("[KDE]\nAutomaticLookAndFeel=false\nLookAndFeelPackage=org.kde.breeze.desktop\n"), ColorTheme::Light);
+        // a key of another group does not count
+        assert_eq!(theme("[General]\nAutomaticLookAndFeel=true\n[KDE]\nLookAndFeelPackage=org.kde.breeze.desktop\n"), ColorTheme::Light);
+    }
+
     use super::*;
     use zbus::zvariant::Value;
 

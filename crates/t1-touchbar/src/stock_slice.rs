@@ -167,7 +167,7 @@ pub enum StepDirection {
 
 /// Independently available default-renderer controls.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct StockCapabilities(u8);
+pub struct StockCapabilities(u16);
 
 impl StockCapabilities {
     pub const DISPLAY_BRIGHTNESS: Self = Self(1);
@@ -183,6 +183,8 @@ impl StockCapabilities {
     /// The camera cannot be cut (no `facetime-auto`, T2): the call page camera
     /// key only shows whether the camera is in use.
     pub const NO_CAMERA_SWITCH: Self = Self(128);
+    /// The desktop colour theme can be read and set: « Clair / Auto / Sombre » on the lights page.
+    pub const THEME: Self = Self(256);
 
     #[must_use]
     pub const fn contains(self, capability: Self) -> bool {
@@ -227,6 +229,8 @@ pub struct StockLevels {
     pub full_charge: Option<bool>,
     /// The camera is cut on purpose (black frames, real camera off).
     pub camera_blocked: bool,
+    /// Desktop colour theme; `None` when it cannot be read.
+    pub theme: Option<ColorTheme>,
 }
 
 /// Application recognised from the stream recording the microphone.
@@ -306,6 +310,45 @@ impl PowerProfile {
     }
 }
 
+/// Desktop colour theme chosen on the lights page: light, dark, or switched by
+/// the desktop itself with the time of day (KDE `AutomaticLookAndFeel`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorTheme {
+    Light,
+    Auto,
+    Dark,
+}
+
+impl ColorTheme {
+    /// Name used by the desktop provider (`set-theme`, `theme=`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "light" => Some(Self::Light),
+            "auto" => Some(Self::Auto),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Clair",
+            Self::Auto => "Auto",
+            Self::Dark => "Sombre",
+        }
+    }
+}
+
 /// Pages of the normal row (fn released).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Page {
@@ -355,6 +398,7 @@ pub enum StockAction {
     SetPowerProfile(PowerProfile),
     /// Charge to 100 % this time, or back to the charge limit.
     ToggleFullCharge,
+    SetTheme(ColorTheme),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -419,6 +463,7 @@ enum Item {
     Network,
     Profile(PowerProfile),
     FullCharge,
+    Theme(ColorTheme),
     CallInfo,
     CallMic,
     CallCamera,
@@ -481,6 +526,30 @@ const LIGHTS_PAGE_PLAIN: [Slot; 5] = [
     slot(Item::NightLight, 1_158, 136, 2),
     slot(Item::KeyboardSlider, 1_310, 664, 3),
     slot(Item::KeyboardToggle, 1_990, 180, 4),
+];
+
+/// With the colour theme (KDE): « Clair / Auto / Sombre » between night light and keyboard.
+const LIGHTS_PAGE_PLAIN_THEME: [Slot; 8] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::DisplaySlider, 278, 680, 1),
+    slot(Item::NightLight, 974, 136, 2),
+    slot(Item::Theme(ColorTheme::Light), 1_126, 120, 3),
+    slot(Item::Theme(ColorTheme::Auto), 1_254, 120, 3),
+    slot(Item::Theme(ColorTheme::Dark), 1_382, 128, 3),
+    slot(Item::KeyboardSlider, 1_526, 448, 4),
+    slot(Item::KeyboardToggle, 1_990, 180, 5),
+];
+
+const LIGHTS_PAGE_THEME: [Slot; 9] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::DisplaySlider, 278, 536, 1),
+    slot(Item::AutoBrightness, 830, 136, 2),
+    slot(Item::NightLight, 974, 136, 2),
+    slot(Item::Theme(ColorTheme::Light), 1_126, 120, 3),
+    slot(Item::Theme(ColorTheme::Auto), 1_254, 120, 3),
+    slot(Item::Theme(ColorTheme::Dark), 1_382, 128, 3),
+    slot(Item::KeyboardSlider, 1_526, 448, 4),
+    slot(Item::KeyboardToggle, 1_990, 180, 5),
 ];
 
 const LIGHTS_PAGE: [Slot; 6] = [
@@ -815,6 +884,7 @@ impl StockBar {
             Item::CallCamera => StockAction::ToggleCamera,
             Item::Profile(profile) => StockAction::SetPowerProfile(profile),
             Item::FullCharge => StockAction::ToggleFullCharge,
+            Item::Theme(theme) => StockAction::SetTheme(theme),
             Item::BatteryInfo | Item::Gpu if matches!(self.page, Page::System) => {
                 StockAction::OpenPage(Page::Power)
             }
@@ -1217,6 +1287,10 @@ impl StockBar {
                 let color = if levels.full_charge == Some(true) { PROGRESS_FILL } else { DIM_LABEL };
                 stock_art::draw_text(frame, bounds, "100 %", color, Align::Center)?;
             }
+            Item::Theme(theme) => {
+                let color = if levels.theme == Some(theme) { LABEL } else { DIM_LABEL };
+                stock_art::draw_text(frame, bounds, theme.label(), color, Align::Center)?;
+            }
         }
         Ok(())
     }
@@ -1589,10 +1663,15 @@ impl StockBar {
                 &VOLUME_PAGE_PLAIN
             }
             Page::Volume => &VOLUME_PAGE,
-            Page::Lights if self.capabilities.contains(StockCapabilities::NO_AUTO_BRIGHTNESS) => {
-                &LIGHTS_PAGE_PLAIN
-            }
-            Page::Lights => &LIGHTS_PAGE,
+            Page::Lights => match (
+                self.capabilities.contains(StockCapabilities::NO_AUTO_BRIGHTNESS),
+                self.capabilities.contains(StockCapabilities::THEME),
+            ) {
+                (true, true) => &LIGHTS_PAGE_PLAIN_THEME,
+                (true, false) => &LIGHTS_PAGE_PLAIN,
+                (false, true) => &LIGHTS_PAGE_THEME,
+                (false, false) => &LIGHTS_PAGE,
+            },
             Page::System => &SYSTEM_PAGE,
             Page::Power if self.capabilities.contains(StockCapabilities::FULL_CHARGE) => {
                 &POWER_PAGE_CHARGE
@@ -1645,6 +1724,7 @@ impl StockBar {
             | Item::Network
             | Item::Profile(_)
             | Item::FullCharge
+            | Item::Theme(_)
             | Item::CallInfo
             | Item::CallCamera => true,
         }
@@ -1932,6 +2012,31 @@ mod tests {
     }
 
     #[test]
+    fn theme_keys_appear_only_with_a_readable_theme_and_pick_it() {
+        let centre = |bar: StockBar, kind: Item| {
+            let item = bar.page_items().into_iter().find(|item| item.item == kind).unwrap();
+            bar.action_at(at(item.bounds.x + item.bounds.width / 2), false)
+        };
+        let plain = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Lights);
+        assert!(plain.page_items().iter().all(|item| !matches!(item.item, Item::Theme(_))));
+        for extra in [StockCapabilities::THEME, StockCapabilities::THEME | StockCapabilities::NO_AUTO_BRIGHTNESS] {
+            let lights = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all() | extra)
+                .unwrap()
+                .with_page(Page::Lights);
+            for theme in [ColorTheme::Light, ColorTheme::Auto, ColorTheme::Dark] {
+                assert_eq!(centre(lights, Item::Theme(theme)), Some(StockAction::SetTheme(theme)));
+                assert_eq!(ColorTheme::from_name(theme.name()), Some(theme));
+            }
+            // the other keys keep working beside them
+            assert_eq!(centre(lights, Item::NightLight), Some(StockAction::ToggleNightLight));
+            assert_eq!(centre(lights, Item::KeyboardToggle), Some(StockAction::ToggleKeyboardLight));
+            let items = lights.page_items();
+            assert!(items.windows(2).all(|pair| pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x));
+        }
+        assert_eq!(ColorTheme::from_name("sepia"), None);
+    }
+
+    #[test]
     fn system_readings_open_the_energy_page_and_its_keys_pick_a_profile() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         let system = bar.with_page(Page::System);
@@ -2010,10 +2115,16 @@ mod tests {
         let Ok(dir) = std::env::var("T1_PREVIEW_DIR") else {
             return;
         };
-        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
-            .unwrap()
-            .with_apps(4, false);
+        let bar = StockBar::new(
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            all() | StockCapabilities::THEME | StockCapabilities::NO_AUTO_BRIGHTNESS,
+        )
+        .unwrap()
+        .with_apps(4, false);
         let levels = StockLevels {
+            theme: Some(ColorTheme::Auto),
+            night_light: true,
             display_brightness: Some(55),
             keyboard_backlight: Some(44),
             volume: Some(34),

@@ -96,6 +96,8 @@ pub struct DesktopState {
     /// Battery charge limit lifted (`Some(true)` = charges to 100 %); `None` when the
     /// battery has no charge limit control (T2: SMC limit at 80 %).
     pub full_charge: Option<bool>,
+    /// Desktop colour theme (`theme=light|auto|dark`); `None` when unknown.
+    pub theme: Option<crate::stock_slice::ColorTheme>,
 }
 
 /// Where the default sink plays.
@@ -133,6 +135,7 @@ pub enum DesktopAction {
     SetPowerProfile(crate::stock_slice::PowerProfile),
     /// Charge to 100 % this time, or back to the 80 % limit.
     ToggleFullCharge,
+    SetTheme(crate::stock_slice::ColorTheme),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -475,6 +478,10 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::ToggleFullCharge) => {
             arguments.push(OsString::from("toggle-full-charge"));
         }
+        ProviderOperation::Desktop(DesktopAction::SetTheme(theme)) => {
+            arguments.push(OsString::from("set-theme"));
+            arguments.push(OsString::from(theme.name()));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -650,6 +657,9 @@ fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
             Some(("prof", value)) => {
                 state.power_profile = crate::stock_slice::PowerProfile::from_name(value);
             }
+            Some(("theme", value)) => {
+                state.theme = crate::stock_slice::ColorTheme::from_name(value);
+            }
             Some(("sink", value)) => {
                 state.output_kind = Some(match value {
                     "sp" => OutputKind::Speakers,
@@ -758,7 +768,7 @@ mod tests {
     #[test]
     fn status_parser_reads_optional_level_extras() {
         assert_eq!(
-            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0 mic=1 sink=hp fx=0 later=7\n"),
+            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0 mic=1 sink=hp fx=0 theme=dark later=7\n"),
             Ok(DesktopState {
                 mic_muted: Some(true),
                 output_kind: Some(OutputKind::Headphones),
@@ -769,6 +779,7 @@ mod tests {
                 no_camera_switch: false,
                 power_profile: None,
                 full_charge: None,
+                theme: Some(crate::stock_slice::ColorTheme::Dark),
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,

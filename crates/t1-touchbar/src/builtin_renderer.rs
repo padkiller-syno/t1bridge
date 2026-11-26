@@ -50,6 +50,8 @@ const BRIGHTNESS_STEP_PERCENT: u8 = 6;
 const LOCAL_LEVEL_GRACE: Duration = Duration::from_millis(1_200);
 const GAUGE_EASE_INTERVAL: Duration = Duration::from_millis(16);
 const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
+/// Same tap again within this delay = a bounce of the digitizer, not a new press.
+const TAP_BOUNCE: Duration = Duration::from_millis(400);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
@@ -345,6 +347,9 @@ fn desktop_stock_capabilities(state: DesktopState) -> StockCapabilities {
     }
     if state.full_charge.is_some() {
         capabilities = capabilities | StockCapabilities::FULL_CHARGE;
+    }
+    if state.theme.is_some() {
+        capabilities = capabilities | StockCapabilities::THEME;
     }
     if state.no_camera_switch {
         capabilities = capabilities | StockCapabilities::NO_CAMERA_SWITCH;
@@ -871,6 +876,12 @@ impl RendererSession {
                 self.levels.power_profile = Some(profile);
                 self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
+                Ok(())
+            }
+            StockAction::SetTheme(theme) => {
+                self.levels.theme = Some(theme);
+                self.hold_local_levels();
+                dispatch_desktop(provider, DesktopAction::SetTheme(theme));
                 Ok(())
             }
             StockAction::ToggleFullCharge => {
@@ -1482,6 +1493,7 @@ impl RendererSession {
             camera_blocked: state.camera_blocked,
             power_profile: state.power_profile,
             full_charge: state.full_charge,
+            theme: state.theme,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -1793,6 +1805,8 @@ struct InputInterpreter {
     pressed: Option<StockAction>,
     repeat: Option<RepeatState>,
     suppress_tap: Option<StockAction>,
+    /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
+    last_tap: Option<(StockAction, Duration)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1817,6 +1831,7 @@ impl InputInterpreter {
             pressed: None,
             repeat: None,
             suppress_tap: None,
+            last_tap: None,
         })
     }
 
@@ -1944,6 +1959,26 @@ impl InputInterpreter {
                 self.suppress_tap = None;
                 continue;
             }
+            // The T2 digitizer sometimes splits one finger into several short contacts: each one
+            // ended in a tap, so a toggle key flipped 2 to 5 times per press (even = no effect).
+            // The same tap within TAP_BOUNCE of the previous one (or of its bounces) is dropped.
+            // Escape, F-keys and steps may really be tapped twice in a row: never filtered.
+            let debounced = !matches!(
+                action,
+                StockAction::Escape
+                    | StockAction::Function(_)
+                    | StockAction::StepDisplayBrightness(_)
+                    | StockAction::StepKeyboardBacklight(_)
+                    | StockAction::StepVolume(_)
+            );
+            let bounce = debounced
+                && self
+                    .last_tap
+                    .is_some_and(|(last, at)| last == action && now.saturating_sub(at) < TAP_BOUNCE);
+            self.last_tap = Some((action, now));
+            if bounce {
+                continue;
+            }
             if !actions.contains(&action) {
                 actions.push(action);
             }
@@ -2033,7 +2068,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleKeyboardLight
         | StockAction::ToggleCamera
         | StockAction::SetPowerProfile(_)
-        | StockAction::ToggleFullCharge => return None,
+        | StockAction::ToggleFullCharge
+        | StockAction::SetTheme(_) => return None,
     })
 }
 
@@ -2744,6 +2780,34 @@ mod tests {
                 .actions,
             [StockAction::Function(FunctionKey::F1)]
         );
+    }
+
+    #[test]
+    fn bouncing_contacts_of_one_press_toggle_once_but_function_keys_repeat() {
+        let dimensions = dimensions();
+        let stock = StockBar::new(dimensions.width(), dimensions.height(), StockCapabilities::AUDIO).unwrap();
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        let tap = |interpreter: &mut InputInterpreter, id: u8, at_ms: u64, x: u32, fn_pressed: bool| {
+            interpreter
+                .ingest(&input(at_ms * 1_000_000, fn_pressed, vec![contact(id, x, 10)]), None)
+                .expect("press");
+            interpreter
+                .ingest(&input((at_ms + 40) * 1_000_000, fn_pressed, Vec::new()), None)
+                .expect("release")
+                .actions
+        };
+        // mute key (native 1 542..1 682 → 92..100 of 130): one finger seen as three contacts, then a new press
+        let mut mutes = 0;
+        for (id, at_ms) in [(1, 0), (2, 120), (3, 260), (4, 900)] {
+            mutes += tap(&mut interpreter, id, at_ms, 96, false)
+                .iter()
+                .filter(|action| **action == StockAction::ToggleMute)
+                .count();
+        }
+        assert_eq!(mutes, 2);
+        // F1 twice in a row stays two key presses
+        assert_eq!(tap(&mut interpreter, 5, 2_000, 15, true), [StockAction::Function(FunctionKey::F1)]);
+        assert_eq!(tap(&mut interpreter, 6, 2_100, 15, true), [StockAction::Function(FunctionKey::F1)]);
     }
 
     #[test]
