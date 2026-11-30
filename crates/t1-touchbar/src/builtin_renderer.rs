@@ -2373,7 +2373,7 @@ impl InputInterpreter {
         }
         if self.pressed != pressed {
             self.long_press_at = pressed
-                .filter(|action| *action == StockAction::OpenPage(Page::Player))
+                .filter(|action| long_press_opens_system(*action))
                 .map(|_| now.saturating_add(LONG_PRESS));
         }
         self.pressed = pressed;
@@ -2483,11 +2483,11 @@ impl InputInterpreter {
         Some(repeat.action)
     }
 
-    /// The finger held on the Plexamp reading long enough: the touch is
+    /// The finger held on the Plexamp reading or the agenda long enough: the touch is
     /// cancelled (no tap on release) and the caller opens the system page.
     fn take_long_press(&mut self, now: Duration) -> bool {
         if self.long_press_at.is_none_or(|at| now < at)
-            || self.pressed != Some(StockAction::OpenPage(Page::Player))
+            || !self.pressed.is_some_and(long_press_opens_system)
         {
             return false;
         }
@@ -2509,6 +2509,12 @@ impl InputInterpreter {
         self.long_press_at = None;
         self.cancel_repeat();
     }
+}
+
+/// Main-bar items whose long press opens the system page instead of their tap
+/// action: the Plexamp reading (tap = Plexamp) and the agenda (tap = GNOME Agenda).
+const fn long_press_opens_system(action: StockAction) -> bool {
+    matches!(action, StockAction::OpenPage(Page::Player) | StockAction::OpenCalendar)
 }
 
 const fn repeatable(action: StockAction) -> bool {
@@ -3370,6 +3376,29 @@ mod tests {
         interpreter.ingest(&held(1), None).expect("press");
         let release = interpreter.ingest(&input(100_000_000, false, Vec::new()), None).expect("release");
         assert_eq!(release.actions, [StockAction::OpenPage(Page::Player)]);
+    }
+
+    #[test]
+    fn a_long_press_on_the_agenda_opens_the_system_page_without_a_tap() {
+        let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
+        let stock = StockBar::new(2_170, 60, StockCapabilities::default())
+            .unwrap()
+            .with_agenda(true);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        let held = |time| input(time, false, vec![contact(1, 1_400, 30)]);
+        interpreter.ingest(&held(1), None).expect("press");
+        assert_eq!(interpreter.pressed, Some(StockAction::OpenCalendar));
+        assert!(!interpreter.take_long_press(Duration::from_millis(200)));
+        assert!(interpreter.take_long_press(Duration::from_millis(600)));
+        interpreter.set_stock(stock.with_page(Page::System));
+        interpreter.ingest(&held(700_000_000), None).expect("still held");
+        let release = interpreter.ingest(&input(800_000_000, false, Vec::new()), None).expect("release");
+        assert!(release.actions.is_empty());
+        // a short touch still opens GNOME Agenda
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        interpreter.ingest(&held(1), None).expect("press");
+        let release = interpreter.ingest(&input(100_000_000, false, Vec::new()), None).expect("release");
+        assert_eq!(release.actions, [StockAction::OpenCalendar]);
     }
 
     #[test]
