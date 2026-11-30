@@ -976,6 +976,15 @@ impl RendererSession {
                 self.player_command(op, provider);
                 Ok(())
             }
+            StockAction::PlayerScrub(permille) => {
+                // follow the finger; polls wait until the seek is sent
+                let player = &mut self.system.player;
+                player.time_ms = player.duration_ms * u64::from(permille.min(1_000)) / 1_000;
+                self.system.player_position_ms = player.time_ms;
+                self.player_received_at = self.now;
+                self.dirty = true;
+                Ok(())
+            }
             StockAction::PlayerJump(index) => {
                 if let Some(entry) = self.system.player.queue.get(usize::from(index)) {
                     let id = entry.id;
@@ -1041,6 +1050,9 @@ impl RendererSession {
             dispatch_desktop(provider, DesktopAction::PlayerState);
             let interval = if main { PLAYER_MAIN_POLL_INTERVAL } else { PLAYER_POLL_INTERVAL };
             self.player_poll_at = Some(now + interval);
+        }
+        if self.input.scrub.is_some() {
+            return;
         }
         if let Some(info) = crate::player::take() {
             if info != self.system.player {
@@ -2108,6 +2120,8 @@ struct InputInterpreter {
     pressed: Option<StockAction>,
     repeat: Option<RepeatState>,
     suppress_tap: Option<StockAction>,
+    /// Waveform position under a dragging finger, sent as one seek on release.
+    scrub: Option<u16>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
     last_tap: Option<(StockAction, Duration)>,
 }
@@ -2134,6 +2148,7 @@ impl InputInterpreter {
             pressed: None,
             repeat: None,
             suppress_tap: None,
+            scrub: None,
             last_tap: None,
         })
     }
@@ -2221,6 +2236,11 @@ impl InputInterpreter {
                 self.repeat = None;
                 self.suppress_tap = None;
             }
+            if let crate::gesture::Gesture::Release(_) = gesture
+                && let Some(permille) = self.scrub.take()
+            {
+                actions.push(StockAction::Player(PlayerOp::Seek(permille)));
+            }
             let cancels =
                 self.touch_id
                     .cancellation_for_gesture(gesture, overlay_state, self.fn_pressed);
@@ -2250,6 +2270,9 @@ impl InputInterpreter {
             };
             if let Some(contact) = dragged {
                 if let Some(action) = self.stock.drag_action_at(contact, self.fn_pressed) {
+                    if let StockAction::PlayerScrub(permille) = action {
+                        self.scrub = Some(permille);
+                    }
                     actions.retain(|queued| {
                         std::mem::discriminant(queued) != std::mem::discriminant(&action)
                     });
@@ -2314,6 +2337,7 @@ impl InputInterpreter {
         self.wait_for_touch_release |= !self.gestures.is_idle();
         self.gestures.cancel_all();
         self.pressed = None;
+        self.scrub = None;
         self.cancel_repeat();
     }
 }
@@ -2379,7 +2403,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ExpandAudio
         | StockAction::TogglePower
         | StockAction::Player(_)
-        | StockAction::PlayerJump(_) => return None,
+        | StockAction::PlayerJump(_)
+        | StockAction::PlayerScrub(_) => return None,
     })
 }
 
@@ -3141,6 +3166,30 @@ mod tests {
                 .actions,
             [StockAction::Function(FunctionKey::F1)]
         );
+    }
+
+    #[test]
+    fn a_drag_on_the_waveform_scrubs_then_seeks_once_on_release() {
+        let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
+        let stock = StockBar::new(2_170, 60, StockCapabilities::default())
+            .unwrap()
+            .with_page(Page::Player);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        let mut actions = Vec::new();
+        for (time, x) in [(1, 900), (20_000_000, 1_000), (40_000_000, 1_150)] {
+            actions.extend(
+                interpreter
+                    .ingest(&input(time, false, vec![contact(1, x, 30)]), None)
+                    .expect("drag")
+                    .actions,
+            );
+        }
+        assert!(!actions.is_empty());
+        assert!(actions.iter().all(|action| matches!(action, StockAction::PlayerScrub(_))));
+        let StockAction::PlayerScrub(last) = *actions.last().unwrap() else { unreachable!() };
+        let release = interpreter.ingest(&input(60_000_000, false, Vec::new()), None).expect("release");
+        assert_eq!(release.actions, [StockAction::Player(PlayerOp::Seek(last))]);
+        assert!(interpreter.scrub.is_none());
     }
 
     #[test]
