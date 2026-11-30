@@ -458,6 +458,7 @@ enum Item {
     CpuGraph,
     Thermal,
     Memory,
+    Vram,
     BatteryInfo,
     Gpu,
     Network,
@@ -562,14 +563,15 @@ const LIGHTS_PAGE: [Slot; 6] = [
 ];
 
 /// The battery and Radeon readings open the energy page.
-const SYSTEM_PAGE: [Slot; 7] = [
+const SYSTEM_PAGE: [Slot; 8] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::CpuGraph, 278, 592, 1),
-    slot(Item::Thermal, 886, 230, 2),
-    slot(Item::Memory, 1_132, 210, 3),
-    slot(Item::Network, 1_358, 270, 4),
-    slot(Item::BatteryInfo, 1_644, 230, 5),
-    slot(Item::Gpu, 1_890, 280, 6),
+    slot(Item::CpuGraph, 278, 362, 1),
+    slot(Item::Thermal, 656, 230, 2),
+    slot(Item::Memory, 902, 210, 3),
+    slot(Item::Network, 1_128, 270, 4),
+    slot(Item::BatteryInfo, 1_414, 230, 5),
+    slot(Item::Vram, 1_660, 214, 6),
+    slot(Item::Gpu, 1_890, 280, 7),
 ];
 
 /// Battery, Radeon, then the three power profiles (the Radeon level follows the
@@ -891,6 +893,7 @@ impl StockBar {
             Item::CpuGraph
             | Item::Thermal
             | Item::Memory
+            | Item::Vram
             | Item::BatteryInfo
             | Item::Gpu
             | Item::Network
@@ -1215,6 +1218,13 @@ impl StockBar {
                 let text = system.memory_mib.map_or_else(
                     || "RAM –".to_owned(),
                     |(used, total)| format!("RAM {} / {} Go", gigabytes(used), gigabytes(total)),
+                );
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::Vram => {
+                let text = system.vram_mib.map_or_else(
+                    || "VRAM –".to_owned(),
+                    |(used, total)| format!("VRAM {} / {} Go", gigabytes(used), gigabytes(total)),
                 );
                 stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
@@ -1712,6 +1722,7 @@ impl StockBar {
             | Item::CpuGraph
             | Item::Thermal
             | Item::Memory
+            | Item::Vram
             | Item::BatteryInfo
             | Item::Gpu
             | Item::Network
@@ -2142,6 +2153,7 @@ mod tests {
         system.temperature_c = Some(54);
         system.fan_rpm = Some(2_160);
         system.memory_mib = Some((5_222, 15_680));
+        system.vram_mib = Some((1_434, 4_096));
         system.battery = Some(crate::system_info::Battery {
             percent: 42,
             deciwatts: 189,
