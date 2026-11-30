@@ -7,6 +7,22 @@ use crate::gesture::{DisplayContact, Gesture};
 use crate::stock_art::{self, Align, AppIcon, Symbol};
 use crate::player::{PlayerOp, Repeat};
 use crate::system_info::{SystemInfo, HISTORY};
+
+/// Icon of a weather condition written by `t1-agenda`.
+fn weather_symbol(icon: crate::agenda::WeatherIcon) -> Symbol {
+    use crate::agenda::WeatherIcon;
+    match icon {
+        WeatherIcon::Clear => Symbol::WeatherClear,
+        WeatherIcon::ClearNight => Symbol::WeatherClearNight,
+        WeatherIcon::FewClouds => Symbol::WeatherFewClouds,
+        WeatherIcon::FewCloudsNight => Symbol::WeatherFewCloudsNight,
+        WeatherIcon::Overcast => Symbol::WeatherOvercast,
+        WeatherIcon::Fog => Symbol::WeatherFog,
+        WeatherIcon::Showers => Symbol::WeatherShowers,
+        WeatherIcon::Snow => Symbol::WeatherSnow,
+        WeatherIcon::Storm => Symbol::WeatherStorm,
+    }
+}
 use crate::stock_labels::{self, AlphaMask};
 
 const NATIVE_WIDTH: u32 = 2_170;
@@ -471,6 +487,8 @@ enum Item {
     MediaPlayPause,
     MediaNext,
     SystemMeter,
+    /// Weather forecast (+3, +6, +9 h) in place of the media keys while no player is open.
+    Forecast,
     Mute,
     VolumePill,
     VolumeSlider,
@@ -547,6 +565,9 @@ const MAIN_PAGE: [Slot; 6] = [
     slot(Item::MediaPlayPause, 890, 152, 3),
     slot(Item::MediaNext, 1_050, 152, 3),
 ];
+/// Forecast plate: the span of the three media keys.
+const FORECAST_X: u32 = 730;
+const FORECAST_WIDTH: u32 = 1_202 - FORECAST_X;
 /// System meter start; folded, it runs up to the compact volume key.
 const METER_X: u32 = 1_218;
 /// Right end of the volume area (end of the active surface).
@@ -736,6 +757,8 @@ pub struct StockBar {
     /// A player plays and `t1-plexamp state` describes it: the main-page meter shows
     /// its cover (or thumbnail), title and artist (Plexamp or any other MPRIS player).
     reading: bool,
+    /// No player is open and `t1-agenda` gives a forecast: it takes the media keys' place.
+    forecast: bool,
     /// Unfolding of the main-page volume, or of the system-page power profiles
     /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
@@ -762,6 +785,7 @@ impl StockBar {
                 call_active: false,
                 plexamp: false,
                 reading: false,
+                forecast: false,
                 audio_open: 0,
             })
         }
@@ -818,6 +842,12 @@ impl StockBar {
         Self { reading, ..self }
     }
 
+    /// Same bar knowing whether a forecast is available for the media keys' place.
+    #[must_use]
+    pub const fn with_forecast(self, forecast: bool) -> Self {
+        Self { forecast, ..self }
+    }
+
     /// Same bar with the main-page volume unfolded to `permille` thousandths.
     #[must_use]
     pub const fn with_audio_open(self, permille: u16) -> Self {
@@ -833,6 +863,11 @@ impl StockBar {
     #[must_use]
     pub const fn reading(self) -> bool {
         self.reading
+    }
+
+    #[must_use]
+    pub const fn forecast(self) -> bool {
+        self.forecast
     }
 
     #[must_use]
@@ -1028,6 +1063,8 @@ impl StockBar {
             Item::MediaPrevious => StockAction::MediaPrevious,
             Item::MediaPlayPause => StockAction::MediaPlayPause,
             Item::MediaNext => StockAction::MediaNext,
+            // the forecast is only shown
+            Item::Forecast => return None,
             Item::SystemMeter if self.call_active => StockAction::OpenPage(Page::Call),
             Item::SystemMeter if self.plexamp => StockAction::OpenPage(Page::Player),
             Item::SystemMeter => StockAction::OpenPage(Page::System),
@@ -1333,6 +1370,12 @@ impl StockBar {
                 };
                 self.draw_icon_and_label(frame, inner, Symbol::Play, label, LABEL)?;
             }
+            Item::Forecast => self.draw_forecast(frame, bounds, &system.agenda.forecast)?,
+            Item::SystemMeter if !system.agenda.is_empty() => {
+                // next appointment and weather instead of the CPU meter, which stays on
+                // the system page (a touch still opens it): redrawn at most once a minute
+                self.draw_agenda(frame, bounds, &system.agenda)?;
+            }
             Item::SystemMeter => {
                 stock_art::draw_symbol(frame, icon_zone, Symbol::Cpu, LABEL)?;
                 let text_width = self.scaled_x(METER_TEXT_ZONE);
@@ -1603,6 +1646,102 @@ impl StockBar {
     }
 
     /// Icon then text, centred together in `bounds`.
+    /// Forecast hours side by side: icon, then « 18h 4° ».
+    fn draw_forecast(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        forecast: &[crate::agenda::Forecast],
+    ) -> Result<(), StockSliceError> {
+        let count = u32::try_from(forecast.len()).unwrap_or(1).max(1);
+        let cell = bounds.width / count;
+        for (index, hour) in (0_u32..).zip(forecast) {
+            let cell_bounds = Rectangle {
+                x: bounds.x + index * cell,
+                width: cell,
+                ..bounds
+            };
+            let text = format!("{} {}°", hour.label, hour.celsius);
+            self.draw_icon_and_label(frame, cell_bounds, weather_symbol(hour.icon), &text, LABEL)?;
+        }
+        Ok(())
+    }
+
+    /// Main page: calendar icon and « Demain 15:00 · Titre » on the left, weather
+    /// icon and temperature on the right. An appointment within the hour (or under
+    /// way) is drawn in the accent colour.
+    fn draw_agenda(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        agenda: &crate::agenda::AgendaInfo,
+    ) -> Result<(), StockSliceError> {
+        let margin = self.scaled_x(14);
+        let icon = self.scaled_x(44).min(bounds.width);
+        let mut right = bounds.x + bounds.width.saturating_sub(margin);
+        if let Some(weather) = agenda.weather {
+            let text = format!("{}°", weather.celsius);
+            let (text_width, _) = stock_art::text_mask(&text, self.scaled_x(90));
+            let text_x = right.saturating_sub(text_width);
+            stock_art::draw_text(
+                frame,
+                Rectangle {
+                    x: text_x,
+                    width: text_width.max(1),
+                    ..bounds
+                },
+                &text,
+                LABEL,
+                Align::Left,
+            )?;
+            let icon_x = text_x.saturating_sub(icon);
+            stock_art::draw_symbol(
+                frame,
+                Rectangle {
+                    x: icon_x,
+                    width: icon,
+                    ..bounds
+                },
+                weather_symbol(weather.icon),
+                LABEL,
+            )?;
+            right = icon_x.saturating_sub(self.scaled_x(12));
+        }
+        let left = bounds.x + margin / 2;
+        let (text, color) = match agenda.event_text() {
+            Some(text) => {
+                let soon = agenda
+                    .event
+                    .as_ref()
+                    .is_some_and(|event| event.start <= agenda.minute * 60 + 3600);
+                (text, if soon { PROGRESS_FILL } else { LABEL })
+            }
+            None => ("Aucun rendez-vous".to_owned(), DIM_LABEL),
+        };
+        stock_art::draw_symbol(
+            frame,
+            Rectangle {
+                x: left,
+                width: icon,
+                ..bounds
+            },
+            Symbol::Calendar,
+            color,
+        )?;
+        stock_art::draw_text(
+            frame,
+            Rectangle {
+                x: left + icon,
+                width: right.saturating_sub(left + icon).max(1),
+                ..bounds
+            },
+            &text,
+            color,
+            Align::Left,
+        )?;
+        Ok(())
+    }
+
     fn draw_icon_and_label(
         self,
         frame: &mut Xrgb8888Frame<'_>,
@@ -2147,6 +2286,11 @@ impl StockBar {
     /// to the left over the meter as it unfolds (compact key below half-way).
     fn main_slots(self) -> Vec<Slot> {
         let mut slots = MAIN_PAGE.to_vec();
+        // no player open: the forecast replaces the (useless) media keys
+        if self.forecast && !self.capabilities.contains(StockCapabilities::MEDIA) {
+            slots.retain(|slot| !matches!(slot.item, Item::MediaPrevious | Item::MediaPlayPause | Item::MediaNext));
+            slots.push(slot(Item::Forecast, FORECAST_X, FORECAST_WIDTH, 3));
+        }
         let audio = self.item_available(Item::AudioKey);
         let open = if audio { u32::from(self.audio_open) } else { 0 };
         let compact_left = if audio { AUDIO_RIGHT - AUDIO_COMPACT_WIDTH } else { AUDIO_RIGHT + GROUP_GAP };
@@ -2279,6 +2423,7 @@ impl StockBar {
             Item::ClipboardKey | Item::ClipEntry(_) => true,
             Item::Close
             | Item::SystemMeter
+            | Item::Forecast
             | Item::CpuGraph
             | Item::Thermal
             | Item::Memory
@@ -3005,6 +3150,76 @@ mod tests {
             ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
         }
         std::fs::write(format!("{dir}/touchbar-lecture.ppm"), ppm).unwrap();
+        // main page at rest: next appointment and weather instead of the CPU meter
+        let idle = StockLevels {
+            call: None,
+            playing: Some(false),
+            ..levels
+        };
+        let bar_forecast = StockBar::new(
+            NATIVE_WIDTH,
+            NATIVE_HEIGHT,
+            StockCapabilities::AUDIO
+                | StockCapabilities::DISPLAY_BRIGHTNESS
+                | StockCapabilities::KEYBOARD_BACKLIGHT
+                | StockCapabilities::THEME,
+        )
+        .unwrap()
+        .with_apps(4, false)
+        .with_forecast(true);
+        for (name, minutes_before) in [("agenda-bientot", 25_u64), ("agenda-demain", 17 * 60)] {
+            let start = 1_796_133_600_u64;
+            let agenda = crate::agenda::AgendaInfo {
+                minute: (start - minutes_before * 60) / 60,
+                ..crate::agenda::parse(
+                    "event_start 1796133600\nevent_end 1796137200\nevent_when Demain 15:00\n\
+                     event_title Point Hebdo js seb\nweather_temp 3\nweather_icon showers\n\
+                     forecast 2h 3 overcast\nforecast 5h 1 fog\nforecast 8h 4 few-clouds\n",
+                )
+            };
+            let resting = SystemInfo {
+                agenda,
+                now_playing: None,
+                ..system.clone()
+            };
+            let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+            let mut frame = Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+            bar_forecast
+                .with_page(Page::Main)
+                .render_page(&mut frame, false, idle, None, &[], &resting)
+                .unwrap();
+            let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
+            for chunk in pixels.chunks_exact(4) {
+                ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+            }
+            std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
+        }
+    }
+
+    #[test]
+    fn forecast_takes_the_media_keys_place_only_without_player() {
+        let items = |capabilities, forecast| {
+            StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, capabilities)
+                .unwrap()
+                .with_forecast(forecast)
+                .page_items()
+                .into_iter()
+                .map(|item| item.item)
+                .collect::<Vec<_>>()
+        };
+        let plain = StockCapabilities::AUDIO;
+        let media = StockCapabilities::AUDIO | StockCapabilities::MEDIA;
+        let without_player = items(plain, true);
+        assert!(without_player.contains(&Item::Forecast));
+        assert!(!without_player.contains(&Item::MediaPlayPause));
+        let with_player = items(media, true);
+        assert!(with_player.contains(&Item::MediaPlayPause));
+        assert!(!with_player.contains(&Item::Forecast));
+        // no forecast written: the keys stay as before
+        assert!(items(plain, false).contains(&Item::MediaPlayPause));
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, plain).unwrap().with_forecast(true);
+        let forecast = bar.page_items().into_iter().find(|item| item.item == Item::Forecast).unwrap().bounds;
+        assert_eq!(bar.action_at(at(forecast.x + forecast.width / 2), false), None);
     }
 
     #[test]

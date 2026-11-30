@@ -50,6 +50,8 @@ pub struct SystemInfo {
     pub player: crate::player::PlayerInfo,
     /// Track position shown, interpolated by the renderer between two polls (ms).
     pub player_position_ms: u64,
+    /// Next appointment and weather (`t1-agenda`), filled by the renderer on the main page.
+    pub agenda: crate::agenda::AgendaInfo,
 }
 
 impl SystemInfo {

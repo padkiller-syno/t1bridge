@@ -1,5 +1,6 @@
 //! Unprivileged Touch Bar rendering and optional desktop integration.
 
+pub mod agenda;
 pub mod builtin_renderer;
 pub mod desktop_provider;
 pub mod framebuffer;
