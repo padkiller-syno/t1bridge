@@ -1154,13 +1154,6 @@ impl StockBar {
                 self.draw_highlight(frame, *item, levels, pressed)?;
                 self.draw_item(frame, *item, levels, system)?;
             }
-            // no second gauge when the Plexamp reading next to it shows the progress
-            if head.item == Item::MediaPrevious
-                && !(self.plexamp && system.player.present)
-                && let Some(progress) = levels.progress
-            {
-                self.draw_gauge(frame, capsule, progress, PROGRESS_FILL)?;
-            }
             start = end;
         }
         Ok(())
