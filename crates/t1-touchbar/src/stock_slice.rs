@@ -359,8 +359,6 @@ pub enum Page {
     Volume,
     Lights,
     System,
-    /// Behind the system page: battery, Radeon and power profiles.
-    Power,
     Apps,
     /// Shown while an application records from the microphone.
     Call,
@@ -407,6 +405,8 @@ pub enum StockAction {
     CopyClipboard(u8),
     /// Unfolds the compact volume key of the main page (mute, slider, output).
     ExpandAudio,
+    /// Unfolds (or folds back) the power profiles from the battery of the system page.
+    TogglePower,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -601,39 +601,23 @@ const LIGHTS_PAGE: [Slot; 6] = [
     slot(Item::KeyboardToggle, 1_990, 180, 4),
 ];
 
-/// The battery and Radeon readings open the energy page.
-const SYSTEM_PAGE: [Slot; 8] = [
+/// System readings; the battery, at the right end, unfolds the power profiles
+/// to its left like the main-page volume (see `system_slots`).
+const SYSTEM_PAGE: [Slot; 7] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::CpuGraph, 278, 362, 1),
     slot(Item::Thermal, 656, 230, 2),
     slot(Item::Memory, 902, 210, 3),
     slot(Item::Network, 1_128, 270, 4),
-    slot(Item::BatteryInfo, 1_414, 230, 5),
-    slot(Item::Vram, 1_660, 214, 6),
-    slot(Item::Gpu, 1_890, 280, 7),
+    slot(Item::Vram, 1_414, 214, 5),
+    slot(Item::Gpu, 1_644, 280, 6),
 ];
-
-/// Battery, Radeon, then the three power profiles (the Radeon level follows the
-/// profile through `amdgpu-power-sync`).
-/// With a battery charge limit (T2): « 100 % » between the Radeon and the profiles.
-const POWER_PAGE_CHARGE: [Slot; 7] = [
-    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::BatteryInfo, 278, 340, 1),
-    slot(Item::Gpu, 634, 220, 2),
-    slot(Item::FullCharge, 870, 144, 3),
-    slot(Item::Profile(PowerProfile::Saver), 1_030, 374, 4),
-    slot(Item::Profile(PowerProfile::Balanced), 1_412, 374, 4),
-    slot(Item::Profile(PowerProfile::Performance), 1_794, 376, 4),
-];
-
-const POWER_PAGE: [Slot; 6] = [
-    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::BatteryInfo, 278, 420, 1),
-    slot(Item::Gpu, 714, 300, 2),
-    slot(Item::Profile(PowerProfile::Saver), 1_030, 374, 3),
-    slot(Item::Profile(PowerProfile::Balanced), 1_412, 374, 3),
-    slot(Item::Profile(PowerProfile::Performance), 1_794, 376, 3),
-];
+/// Compact battery reading, at the right end of the system page.
+const BATTERY_X: u32 = 1_940;
+const BATTERY_WIDTH: u32 = 230;
+/// Left end of the unfolded power profiles: they cover everything after the CPU graph.
+const POWER_LEFT: u32 = 656;
+const FULL_CHARGE_WIDTH: u32 = 144;
 
 /// Application and duration, microphone and camera, then speaker mute and volume.
 const CALL_PAGE: [Slot; 6] = [
@@ -671,7 +655,8 @@ pub struct StockBar {
     page: Page,
     /// A call is in progress: the main-page meter becomes a way back to the call page.
     call_active: bool,
-    /// Unfolding of the main-page volume (0 = compact key, `AUDIO_OPEN` = unfolded).
+    /// Unfolding of the main-page volume, or of the system-page power profiles
+    /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
 }
 
@@ -969,9 +954,7 @@ impl StockBar {
             Item::Profile(profile) => StockAction::SetPowerProfile(profile),
             Item::FullCharge => StockAction::ToggleFullCharge,
             Item::Theme(theme) => StockAction::SetTheme(theme),
-            Item::BatteryInfo | Item::Gpu if matches!(self.page, Page::System) => {
-                StockAction::OpenPage(Page::Power)
-            }
+            Item::BatteryInfo if matches!(self.page, Page::System) => StockAction::TogglePower,
             Item::CpuGraph
             | Item::Thermal
             | Item::Memory
@@ -1393,7 +1376,7 @@ impl StockBar {
                 stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
             Item::Gpu => {
-                let text = gpu_text(system, self.page);
+                let text = gpu_text(system);
                 stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
             Item::Profile(profile) => {
@@ -1801,6 +1784,43 @@ impl StockBar {
         slots
     }
 
+    /// System page: readings, then the battery, whose power profiles grow to the
+    /// left over the readings as they unfold (compact battery below half-way).
+    fn system_slots(self) -> Vec<Slot> {
+        let open = u32::from(self.audio_open);
+        let left = BATTERY_X - (BATTERY_X - POWER_LEFT) * open / u32::from(AUDIO_OPEN);
+        let mut slots: Vec<Slot> = SYSTEM_PAGE
+            .iter()
+            .copied()
+            .filter(|slot| slot.x + slot.width + GROUP_GAP <= left)
+            .collect();
+        if open * 2 < u32::from(AUDIO_OPEN) {
+            slots.push(slot(Item::BatteryInfo, left, AUDIO_RIGHT - left, 7));
+            return slots;
+        }
+        let mut right = BATTERY_X;
+        if self.capabilities.contains(StockCapabilities::FULL_CHARGE) {
+            right -= AUDIO_GAP + FULL_CHARGE_WIDTH;
+            slots.push(slot(Item::FullCharge, right, FULL_CHARGE_WIDTH, 8));
+        }
+        let span = right.saturating_sub(AUDIO_GAP + left);
+        for (index, profile) in [PowerProfile::Saver, PowerProfile::Balanced, PowerProfile::Performance]
+            .into_iter()
+            .enumerate()
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let index = index as u32;
+            let start = left + ceiling_partition(index, span, 3);
+            let end = left + ceiling_partition(index + 1, span, 3);
+            let gap = if index == 0 { 0 } else { AUDIO_GAP };
+            slots.push(slot(Item::Profile(profile), start + gap, (end - start).saturating_sub(gap).max(1), 7));
+        }
+        slots.push(slot(Item::BatteryInfo, BATTERY_X, BATTERY_WIDTH, 8));
+        // keep the drawing order left to right
+        slots.sort_by_key(|slot| slot.x);
+        slots
+    }
+
     fn page_items(self) -> Vec<LaidOutItem> {
         let main;
         let slots: &[Slot] = match self.page {
@@ -1821,11 +1841,10 @@ impl StockBar {
                 (false, true) => &LIGHTS_PAGE_THEME,
                 (false, false) => &LIGHTS_PAGE,
             },
-            Page::System => &SYSTEM_PAGE,
-            Page::Power if self.capabilities.contains(StockCapabilities::FULL_CHARGE) => {
-                &POWER_PAGE_CHARGE
+            Page::System => {
+                main = self.system_slots();
+                &main
             }
-            Page::Power => &POWER_PAGE,
             Page::Call => &CALL_PAGE,
             Page::Clipboard => &CLIPBOARD_PAGE,
         };
@@ -1981,23 +2000,15 @@ fn tenths(value: u32) -> String {
 
 /// Radeon tile: load, temperature and power on the system page; level and
 /// power on the energy page (where the level follows the chosen profile).
-fn gpu_text(system: &SystemInfo, page: Page) -> String {
-    let watts = system.gpu_deciwatts.map(|deciwatts| format!("{} W", tenths(deciwatts)));
-    let parts: Vec<String> = if matches!(page, Page::System) {
-        [
-            system.gpu_busy_percent.map(|percent| format!("GPU {percent} %")),
-            system.gpu_temperature_c.map(|celsius| format!("{celsius}°")),
-            watts,
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    } else {
-        [Some(system.gpu_level.clone().unwrap_or_else(|| "GPU".to_owned())), watts]
-            .into_iter()
-            .flatten()
-            .collect()
-    };
+fn gpu_text(system: &SystemInfo) -> String {
+    let parts: Vec<String> = [
+        system.gpu_busy_percent.map(|percent| format!("GPU {percent} %")),
+        system.gpu_temperature_c.map(|celsius| format!("{celsius}°")),
+        system.gpu_deciwatts.map(|deciwatts| format!("{} W", tenths(deciwatts))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if parts.is_empty() { "GPU –".to_owned() } else { parts.join(" · ") }
 }
 
@@ -2141,7 +2152,7 @@ mod tests {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
-        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Power, Page::Call] {
+        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
             let mut right = bar.escape_right();
@@ -2242,41 +2253,67 @@ mod tests {
     }
 
     #[test]
-    fn system_readings_open_the_energy_page_and_its_keys_pick_a_profile() {
+    fn system_battery_unfolds_the_power_profiles_in_place() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         let system = bar.with_page(Page::System);
         let centre = |bar: StockBar, kind: Item| {
             let item = bar.page_items().into_iter().find(|item| item.item == kind).unwrap();
             bar.action_at(at(item.bounds.x + item.bounds.width / 2), false)
         };
-        assert_eq!(centre(system, Item::BatteryInfo), Some(StockAction::OpenPage(Page::Power)));
-        assert_eq!(centre(system, Item::Gpu), Some(StockAction::OpenPage(Page::Power)));
-        let power = bar.with_page(Page::Power);
-        assert_eq!(centre(power, Item::BatteryInfo), None);
+        // folded: the battery is the last reading and toggles the profiles; the GPU only reads
+        let items = system.page_items();
+        assert_eq!(items.last().unwrap().item, Item::BatteryInfo);
+        assert_eq!(centre(system, Item::BatteryInfo), Some(StockAction::TogglePower));
+        assert_eq!(centre(system, Item::Gpu), None);
+        assert!(items.iter().all(|item| !matches!(item.item, Item::Profile(_))));
+        // unfolded: CPU graph kept, readings covered, profiles then the battery
+        let open = system.with_audio_open(AUDIO_OPEN);
+        let kinds: Vec<Item> = open.page_items().iter().map(|item| item.item).collect();
+        assert_eq!(
+            kinds,
+            [
+                Item::Close,
+                Item::CpuGraph,
+                Item::Profile(PowerProfile::Saver),
+                Item::Profile(PowerProfile::Balanced),
+                Item::Profile(PowerProfile::Performance),
+                Item::BatteryInfo,
+            ]
+        );
+        assert_eq!(centre(open, Item::BatteryInfo), Some(StockAction::TogglePower));
         for profile in [PowerProfile::Saver, PowerProfile::Balanced, PowerProfile::Performance] {
-            assert_eq!(
-                centre(power, Item::Profile(profile)),
-                Some(StockAction::SetPowerProfile(profile))
-            );
+            assert_eq!(centre(open, Item::Profile(profile)), Some(StockAction::SetPowerProfile(profile)));
             assert_eq!(PowerProfile::from_name(profile.name()), Some(profile));
         }
         assert_eq!(PowerProfile::from_name("turbo"), None);
-        // « 100 % » only with a battery charge limit, between the Radeon and the profiles
-        assert!(power.page_items().iter().all(|item| item.item != Item::FullCharge));
+        // half-way: still the compact battery, wider, over the hidden readings
+        let half = system.with_audio_open(AUDIO_OPEN / 2 - 1).page_items();
+        assert_eq!(half.last().unwrap().item, Item::BatteryInfo);
+        assert!(half.iter().all(|item| item.item != Item::Gpu));
+        // « 100 % » only with a battery charge limit, between the profiles and the battery
         let charge = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all() | StockCapabilities::FULL_CHARGE)
             .unwrap()
-            .with_page(Page::Power);
+            .with_page(Page::System)
+            .with_audio_open(AUDIO_OPEN);
+        let kinds: Vec<Item> = charge.page_items().iter().map(|item| item.item).collect();
+        assert_eq!(kinds[kinds.len() - 2..], [Item::FullCharge, Item::BatteryInfo]);
         assert_eq!(centre(charge, Item::FullCharge), Some(StockAction::ToggleFullCharge));
         assert_eq!(
             centre(charge, Item::Profile(PowerProfile::Saver)),
             Some(StockAction::SetPowerProfile(PowerProfile::Saver))
         );
+        for bar in [open, charge] {
+            let items = bar.page_items();
+            for pair in items.windows(2) {
+                assert!(pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x);
+            }
+        }
     }
 
     #[test]
     fn secondary_pages_close_and_sliders_span_their_track() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all());
-        for page in [Page::Volume, Page::Lights, Page::System, Page::Power] {
+        for page in [Page::Volume, Page::Lights, Page::System] {
             let bar = bar.unwrap().with_page(page);
             assert_eq!(bar.page(), page);
             assert_eq!(bar.action_at(at(APPS_CLOSE_X + 10), false), Some(StockAction::ClosePage));
@@ -2389,7 +2426,7 @@ mod tests {
             ("volume-casque", Page::Volume, 0, headset),
             ("lights", Page::Lights, 0, levels),
             ("system", Page::System, 0, levels),
-            ("energie", Page::Power, 0, levels),
+            ("system-modes", Page::System, AUDIO_OPEN, levels),
             ("call", Page::Call, 0, levels),
             ("historique", Page::Clipboard, 0, levels),
         ] {

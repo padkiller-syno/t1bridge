@@ -850,6 +850,10 @@ impl RendererSession {
                 self.animate_audio(AUDIO_OPEN);
                 Ok(())
             }
+            StockAction::TogglePower => {
+                self.animate_audio(if self.audio_target == AUDIO_OPEN { 0 } else { AUDIO_OPEN });
+                Ok(())
+            }
             StockAction::ClosePage => {
                 if self.stock.page() == Page::Call {
                     self.call_dismissed = true;
@@ -1394,7 +1398,7 @@ impl RendererSession {
     /// Secondary pages close themselves once left untouched.
     fn advance_page(&mut self, now: Duration) {
         let timeout = match self.stock.page() {
-            Page::Volume | Page::Lights | Page::Power => Some(PAGE_TIMEOUT),
+            Page::Volume | Page::Lights => Some(PAGE_TIMEOUT),
             Page::System => Some(SYSTEM_PAGE_TIMEOUT),
             Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
             _ => None,
@@ -1421,7 +1425,7 @@ impl RendererSession {
             if self.levels.call.is_some() {
                 let replaceable = matches!(
                     page,
-                    Page::Main | Page::Volume | Page::Lights | Page::System | Page::Power
+                    Page::Main | Page::Volume | Page::Lights | Page::System
                 ) && !(page != Page::Main
                     && now.saturating_sub(self.page_touched_at) < PAGE_TIMEOUT);
                 if !self.call_dismissed && replaceable {
@@ -1514,7 +1518,7 @@ impl RendererSession {
     /// System readings, only while the meter or the system page is on screen.
     fn advance_system(&mut self, now: Duration) {
         let interval = match self.stock.page() {
-            Page::System | Page::Power => SYSTEM_PAGE_INTERVAL,
+            Page::System => SYSTEM_PAGE_INTERVAL,
             Page::Main => SYSTEM_METER_INTERVAL,
             _ => return,
         };
@@ -2248,7 +2252,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleFullCharge
         | StockAction::SetTheme(_)
         | StockAction::CopyClipboard(_)
-        | StockAction::ExpandAudio => return None,
+        | StockAction::ExpandAudio
+        | StockAction::TogglePower => return None,
     })
 }
 
