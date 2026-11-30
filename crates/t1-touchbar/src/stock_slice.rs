@@ -362,6 +362,8 @@ pub enum Page {
     Apps,
     /// Shown while an application records from the microphone.
     Call,
+    /// Clipboard history: opens by itself on a new text selection.
+    Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,6 +401,8 @@ pub enum StockAction {
     /// Charge to 100 % this time, or back to the charge limit.
     ToggleFullCharge,
     SetTheme(ColorTheme),
+    /// Makes this clipboard history entry (0 = newest) the clipboard content again.
+    CopyClipboard(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -438,6 +442,10 @@ impl From<FramebufferError> for StockSliceError {
 enum Item {
     Apps,
     Close,
+    /// Main bar key opening the clipboard history.
+    ClipboardKey,
+    /// Clipboard history entry (0 = newest).
+    ClipEntry(u8),
     LightsDisplay,
     LightsKeyboard,
     MediaPrevious,
@@ -490,16 +498,26 @@ const fn slot(item: Item, x: u32, width: u32, group: u8) -> Slot {
 }
 
 /// Escape, applications, lights, media, system meter, mute and volume.
-const MAIN_PAGE: [Slot; 9] = [
+const MAIN_PAGE: [Slot; 10] = [
     slot(Item::Apps, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::LightsDisplay, 278, 140, 1),
     slot(Item::LightsKeyboard, 426, 140, 1),
     slot(Item::MediaPrevious, 582, 152, 2),
     slot(Item::MediaPlayPause, 742, 152, 2),
     slot(Item::MediaNext, 902, 152, 2),
-    slot(Item::SystemMeter, 1_070, 456, 3),
-    slot(Item::Mute, 1_542, 140, 4),
-    slot(Item::VolumePill, 1_690, 480, 4),
+    slot(Item::ClipboardKey, 1_070, 140, 3),
+    slot(Item::SystemMeter, 1_226, 300, 4),
+    slot(Item::Mute, 1_542, 140, 5),
+    slot(Item::VolumePill, 1_690, 480, 5),
+];
+
+/// Clipboard history: the four newest entries; a touch copies one back.
+const CLIPBOARD_PAGE: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::ClipEntry(0), 278, 461, 1),
+    slot(Item::ClipEntry(1), 755, 461, 2),
+    slot(Item::ClipEntry(2), 1_232, 461, 3),
+    slot(Item::ClipEntry(3), 1_709, 461, 4),
 ];
 
 const VOLUME_PAGE: [Slot; 6] = [
@@ -864,6 +882,8 @@ impl StockBar {
             Item::MediaNext => StockAction::MediaNext,
             Item::SystemMeter if self.call_active => StockAction::OpenPage(Page::Call),
             Item::SystemMeter => StockAction::OpenPage(Page::System),
+            Item::ClipboardKey => StockAction::OpenPage(Page::Clipboard),
+            Item::ClipEntry(index) => StockAction::CopyClipboard(index),
             Item::Mute => StockAction::ToggleMute,
             Item::VolumePill => StockAction::OpenPage(Page::Volume),
             Item::VolumeSlider => StockAction::SetVolume(self.slider_value(item.bounds, x)),
@@ -1048,6 +1068,17 @@ impl StockBar {
         };
         match item.item {
             Item::Apps => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
+            Item::ClipboardKey => stock_art::draw_symbol(frame, bounds, Symbol::Clipboard, LABEL)?,
+            Item::ClipEntry(index) => {
+                let text = match system.clipboard.get(usize::from(index)) {
+                    Some(entry) => entry.as_str(),
+                    None if index == 0 => "Historique vide",
+                    None => "",
+                };
+                if !text.is_empty() {
+                    stock_art::draw_text(frame, bounds, text, LABEL, Align::Center)?;
+                }
+            }
             Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
             Item::LightsDisplay => {
                 let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { LABEL };
@@ -1681,6 +1712,7 @@ impl StockBar {
             }
             Page::Power => &POWER_PAGE,
             Page::Call => &CALL_PAGE,
+            Page::Clipboard => &CLIPBOARD_PAGE,
         };
         slots
             .iter()
@@ -1717,6 +1749,7 @@ impl StockBar {
             | Item::Effects
             | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
             Item::Apps => self.app_count > 0,
+            Item::ClipboardKey | Item::ClipEntry(_) => true,
             Item::Close
             | Item::SystemMeter
             | Item::CpuGraph
@@ -1992,6 +2025,7 @@ mod tests {
             (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
             (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
             (Item::MediaNext, Some(StockAction::MediaNext)),
+            (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::SystemMeter, Some(StockAction::OpenPage(Page::System))),
             (Item::Mute, Some(StockAction::ToggleMute)),
             (Item::VolumePill, Some(StockAction::OpenPage(Page::Volume))),
@@ -2003,7 +2037,7 @@ mod tests {
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
         // a plain tap on the volume key opens the page, a drag sets the level
-        let pill = items[8].bounds;
+        let pill = items[9].bounds;
         assert_eq!(
             bar.drag_action_at(at(pill.x + pill.width - 1), false),
             Some(StockAction::SetVolume(100))
@@ -2013,6 +2047,22 @@ mod tests {
         // the launcher key needs entries
         let no_apps = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         assert_eq!(no_apps.action_at(at(APPS_CLOSE_X + 10), false), None);
+    }
+
+    #[test]
+    fn clipboard_page_entries_copy_their_line_back() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Clipboard);
+        let items = bar.page_items();
+        assert_eq!(items.len(), 5);
+        assert_eq!(bar.action_at(at(items[0].bounds.x + 10), false), Some(StockAction::ClosePage));
+        for (index, item) in items[1..].iter().enumerate() {
+            let index = u8::try_from(index).unwrap();
+            assert_eq!(item.item, Item::ClipEntry(index));
+            assert_eq!(
+                bar.action_at(at(item.bounds.x + item.bounds.width / 2), false),
+                Some(StockAction::CopyClipboard(index))
+            );
+        }
     }
 
     #[test]
@@ -2166,6 +2216,11 @@ mod tests {
         system.gpu_busy_percent = Some(81);
         system.network_bytes_per_second = Some((12_345_678, 345_000));
         system.now_playing = Some("Bohemian Rhapsody — Queen (Remastered 2011, version longue)".to_owned());
+        system.clipboard = vec![
+            "ssh benoit@192.168.0.223 journalctl -k -b".to_owned(),
+            "Bonjour, les fichiers sont dans le dossier partagé ⏎ Bonne journée".to_owned(),
+            "https://github.com/t2linux/linux-t2-patches".to_owned(),
+        ];
         for (name, page) in [
             ("main", Page::Main),
             ("volume", Page::Volume),
@@ -2173,6 +2228,7 @@ mod tests {
             ("system", Page::System),
             ("energie", Page::Power),
             ("call", Page::Call),
+            ("historique", Page::Clipboard),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =

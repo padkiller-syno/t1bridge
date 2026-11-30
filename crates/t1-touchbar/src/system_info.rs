@@ -44,6 +44,8 @@ pub struct SystemInfo {
     pub network_bytes_per_second: Option<(u64, u64)>,
     /// « Title — Artist » of the playing track (MPRIS), filled by the renderer.
     pub now_playing: Option<String>,
+    /// Clipboard history, newest first (provider `clip-list`), filled by the renderer.
+    pub clipboard: Vec<String>,
 }
 
 impl SystemInfo {

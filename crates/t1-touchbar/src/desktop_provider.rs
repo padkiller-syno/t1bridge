@@ -22,6 +22,11 @@ pub const PROVIDER_ENVIRONMENT: &str = "T1BRIDGE_DESKTOP_PROVIDER";
 const STATUS_MAGIC: &str = "T1BRIDGE-DESKTOP";
 const STATUS_VERSION: &str = "1";
 const STATUS_OUTPUT_LIMIT: usize = 128;
+/// `clip-list`: a few lines of clipboard history, already shortened by the provider.
+const CLIPBOARD_OUTPUT_LIMIT: usize = 4_096;
+const CLIPBOARD_DEADLINE: Duration = Duration::from_millis(1_500);
+/// Entries kept from `clip-list` (the clipboard page shows four).
+pub const CLIPBOARD_ENTRIES: usize = 4;
 const CALL_DEADLINE: Duration = Duration::from_millis(500);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const WAIT_INTERVAL: Duration = Duration::from_millis(5);
@@ -98,6 +103,9 @@ pub struct DesktopState {
     pub full_charge: Option<bool>,
     /// Desktop colour theme (`theme=light|auto|dark`); `None` when unknown.
     pub theme: Option<crate::stock_slice::ColorTheme>,
+    /// Modification time (ns) of `$XDG_RUNTIME_DIR/t1bridge-selection`, touched by
+    /// a selection watcher whenever the primary selection changes; 0 when absent.
+    pub selection: u64,
 }
 
 /// Where the default sink plays.
@@ -136,6 +144,11 @@ pub enum DesktopAction {
     /// Charge to 100 % this time, or back to the 80 % limit.
     ToggleFullCharge,
     SetTheme(crate::stock_slice::ColorTheme),
+    /// Reads the clipboard history (`clip-list`); the result is published for
+    /// [`clipboard_history`].
+    ListClipboard,
+    /// Makes this history entry (0 = newest) the clipboard content again (`clip-copy`).
+    CopyClipboard(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,6 +347,8 @@ fn provider_worker(
             report_availability(&mut available, false);
             DesktopState::default()
         };
+        let mut state = state;
+        state.selection = selection_marker();
         // Publish every authoritative poll, including an unchanged value. The
         // renderer may be displaying an optimistic action result that a failed
         // or no-op provider did not actually apply.
@@ -349,6 +364,10 @@ fn provider_worker(
                 }
                 break;
             };
+            if action == DesktopAction::ListClipboard {
+                publish_clipboard(query_clipboard(path).unwrap_or_default());
+                continue;
+            }
             if run_action(path, ProviderOperation::Desktop(action)).is_err() {
                 report_availability(&mut available, false);
             }
@@ -392,6 +411,56 @@ fn report_availability(previous: &mut Option<bool>, current: bool) {
         eprintln!("t1-touchbar: configured desktop provider is unavailable");
     }
     *previous = Some(current);
+}
+
+/// Clipboard history read by the provider worker (text cannot cross in the
+/// `Copy` desktop state); newest first.
+static CLIPBOARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn publish_clipboard(entries: Vec<String>) {
+    if let Ok(mut slot) = CLIPBOARD.lock() {
+        *slot = entries;
+    }
+}
+
+/// Latest clipboard history returned by `clip-list`, newest first.
+#[must_use]
+pub fn clipboard_history() -> Vec<String> {
+    CLIPBOARD.lock().map(|slot| slot.clone()).unwrap_or_default()
+}
+
+/// One entry per line, newest first; blank lines are skipped.
+fn parse_clipboard(output: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(CLIPBOARD_ENTRIES)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn query_clipboard(path: &Path) -> Result<Vec<String>, DesktopProviderError> {
+    let output = run_provider_limited(
+        path,
+        &["v1", "clip-list"],
+        Some(CLIPBOARD_OUTPUT_LIMIT),
+        CLIPBOARD_DEADLINE,
+    )?;
+    Ok(parse_clipboard(&output))
+}
+
+/// Modification time of the selection marker in nanoseconds (0 when absent).
+fn selection_marker() -> u64 {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return 0;
+    };
+    fs::metadata(Path::new(&runtime).join("t1bridge-selection"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_nanos()).ok())
+        .unwrap_or(0)
 }
 
 fn query_status(path: &Path) -> Result<DesktopState, DesktopProviderError> {
@@ -482,6 +551,13 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
             arguments.push(OsString::from("set-theme"));
             arguments.push(OsString::from(theme.name()));
         }
+        ProviderOperation::Desktop(DesktopAction::ListClipboard) => {
+            arguments.push(OsString::from("clip-list"));
+        }
+        ProviderOperation::Desktop(DesktopAction::CopyClipboard(index)) => {
+            arguments.push(OsString::from("clip-copy"));
+            arguments.push(OsString::from(index.to_string()));
+        }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
             arguments.push(OsString::from(match reason {
@@ -498,6 +574,22 @@ fn run_provider(
     arguments: &[impl AsRef<OsStr>],
     capture_output: bool,
 ) -> Result<Vec<u8>, DesktopProviderError> {
+    run_provider_limited(
+        path,
+        arguments,
+        capture_output.then_some(STATUS_OUTPUT_LIMIT),
+        CALL_DEADLINE,
+    )
+}
+
+fn run_provider_limited(
+    path: &Path,
+    arguments: &[impl AsRef<OsStr>],
+    output_limit: Option<usize>,
+    call_deadline: Duration,
+) -> Result<Vec<u8>, DesktopProviderError> {
+    let capture_output = output_limit.is_some();
+    let limit = output_limit.unwrap_or(0);
     let mut command = Command::new(path);
     command
         .args(arguments)
@@ -516,11 +608,11 @@ fn run_provider(
         None
     };
     let mut child = command.spawn().map_err(|_| DesktopProviderError::Spawn)?;
-    let deadline = Instant::now() + CALL_DEADLINE;
+    let deadline = Instant::now() + call_deadline;
     let mut output = Vec::new();
     loop {
         if let Some(reader) = reader.as_mut()
-            && let Err(error) = read_available(reader, &mut output)
+            && let Err(error) = read_available(reader, &mut output, limit)
         {
             terminate(&mut child);
             return Err(error);
@@ -528,7 +620,7 @@ fn run_provider(
         match child.try_wait().map_err(|_| DesktopProviderError::Failed)? {
             Some(status) => {
                 if let Some(reader) = reader.as_mut()
-                    && let Err(error) = read_available(reader, &mut output)
+                    && let Err(error) = read_available(reader, &mut output, limit)
                 {
                     terminate(&mut child);
                     return Err(error);
@@ -547,13 +639,14 @@ fn run_provider(
 fn read_available(
     reader: &mut UnixStream,
     output: &mut Vec<u8>,
+    limit: usize,
 ) -> Result<(), DesktopProviderError> {
     let mut buffer = [0_u8; 64];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(()),
             Ok(length) => {
-                if output.len().saturating_add(length) > STATUS_OUTPUT_LIMIT {
+                if output.len().saturating_add(length) > limit {
                     return Err(DesktopProviderError::Output);
                 }
                 output.extend_from_slice(&buffer[..length]);
@@ -780,6 +873,7 @@ mod tests {
                 power_profile: None,
                 full_charge: None,
                 theme: Some(crate::stock_slice::ColorTheme::Dark),
+                selection: 0,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,
