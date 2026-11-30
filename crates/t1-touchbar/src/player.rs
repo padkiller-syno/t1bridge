@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use crate::framebuffer::Rgb;
 use crate::stock_art::AppIcon;
 
-/// Covers are square straight-alpha RGBA files of this side (`t1-plexamp`).
+/// Covers are straight-alpha RGBA files of this height (`t1-plexamp`): square
+/// for Plexamp, wider for a video thumbnail (16:9 gives 92 pixels).
 pub const COVER_SIDE: u32 = 52;
+/// Widest cover accepted.
+pub const COVER_MAX_WIDTH: u32 = 96;
 /// Queue entries shown on the queue page.
 pub const QUEUE_ENTRIES: usize = 4;
 /// Waveform points kept.
@@ -124,14 +127,16 @@ impl CoverCache {
             return None;
         }
         let rgba = fs::read(path).ok()?;
-        if rgba.len() != usize::try_from(COVER_SIDE * COVER_SIDE * 4).ok()? {
+        let row = usize::try_from(COVER_SIDE * 4).ok()?;
+        let width = u32::try_from(rgba.len() / row).ok()?;
+        if rgba.len() % row != 0 || !(COVER_SIDE..=COVER_MAX_WIDTH).contains(&width) {
             return None;
         }
         if self.covers.len() >= COVER_CACHE {
             self.covers.clear();
         }
         let icon = Arc::new(AppIcon {
-            width: COVER_SIDE,
+            width,
             height: COVER_SIDE,
             rgba,
         });
@@ -249,5 +254,18 @@ mod tests {
         assert_eq!(info.accent, Some(Rgb { red: 0xae, green: 0x75, blue: 0x53 }));
         assert_eq!(info.progress(1000), 250);
         assert!(!parse(b"state stopped\n", &mut covers).present);
+    }
+
+    #[test]
+    fn keeps_square_and_wide_covers_only() {
+        let dir = std::env::temp_dir().join(format!("t1-cover-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut covers = CoverCache::default();
+        for (width, kept) in [(52, true), (92, true), (40, false), (120, false)] {
+            let path = dir.join(format!("{width}.rgba"));
+            fs::write(&path, vec![0; usize::try_from(width * COVER_SIDE * 4).unwrap()]).unwrap();
+            assert_eq!(covers.get(&path).map(|icon| icon.width), kept.then_some(width), "{width}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
