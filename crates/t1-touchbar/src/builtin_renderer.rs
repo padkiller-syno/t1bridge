@@ -61,6 +61,10 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The launcher page goes back to the main page when no application was picked.
 const APPS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Clipboard page opened by a text selection (or by hand) closes after this.
+const CLIPBOARD_PAGE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Selection changes this soon after a copy-back are ignored (clipboard/selection sync).
+const CLIPBOARD_COPY_QUIET: Duration = Duration::from_secs(2);
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
@@ -405,6 +409,11 @@ struct RendererSession {
     call_started_at: Option<Duration>,
     /// Call page closed by the user: not reopened until the call ends.
     call_dismissed: bool,
+    /// Last selection marker seen (`None` until the first desktop state).
+    selection_seen: Option<u64>,
+    /// The clipboard history must be read again (page opened, new selection).
+    clipboard_refresh: bool,
+    clipboard_copied_at: Option<Duration>,
     call_shown_seconds: u32,
     touch_context: Option<TouchIdContext>,
     touch_misses: u8,
@@ -475,6 +484,9 @@ impl RendererSession {
             keyboard_restore: DEFAULT_KEYBOARD_LEVEL,
             call_started_at: None,
             call_dismissed: false,
+            selection_seen: None,
+            clipboard_refresh: false,
+            clipboard_copied_at: None,
             call_shown_seconds: 0,
             touch_context: None,
             touch_misses: 0,
@@ -814,6 +826,9 @@ impl RendererSession {
                 if page == Page::Call {
                     self.call_dismissed = false;
                 }
+                if page == Page::Clipboard {
+                    self.clipboard_refresh = true;
+                }
                 self.set_page(page);
                 Ok(())
             }
@@ -888,6 +903,14 @@ impl RendererSession {
                 self.levels.power_profile = Some(profile);
                 self.hold_local_levels();
                 dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
+                Ok(())
+            }
+            StockAction::CopyClipboard(index) => {
+                if usize::from(index) < self.system.clipboard.len() {
+                    dispatch_desktop(provider, DesktopAction::CopyClipboard(index));
+                    self.clipboard_copied_at = Some(self.now);
+                    self.set_page(Page::Main);
+                }
                 Ok(())
             }
             StockAction::SetTheme(theme) => {
@@ -1089,6 +1112,7 @@ impl RendererSession {
         self.advance_gauges(now);
         self.advance_page(now);
         self.advance_call(now);
+        self.advance_clipboard(provider);
         self.advance_system(now);
         if !self.display_off
             && !self.input.wait_for_touch_release
@@ -1309,6 +1333,7 @@ impl RendererSession {
         let timeout = match self.stock.page() {
             Page::Volume | Page::Lights | Page::Power => Some(PAGE_TIMEOUT),
             Page::System => Some(SYSTEM_PAGE_TIMEOUT),
+            Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
             _ => None,
         };
         if timeout.is_some_and(|timeout| {
@@ -1347,6 +1372,47 @@ impl RendererSession {
             let seconds = self.call_seconds(now);
             if seconds != self.call_shown_seconds {
                 self.call_shown_seconds = seconds;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// A new text selection (marker touched by the selection watcher) opens the
+    /// clipboard page from the main bar, or keeps an open one up to date.
+    fn note_selection(&mut self, selection: u64) {
+        let previous = self.selection_seen.replace(selection);
+        if previous.is_none_or(|previous| previous == selection) || selection == 0 {
+            return;
+        }
+        if self
+            .clipboard_copied_at
+            .is_some_and(|at| self.now.saturating_sub(at) < CLIPBOARD_COPY_QUIET)
+        {
+            return;
+        }
+        match self.stock.page() {
+            Page::Main if !self.stock.apps_open() && self.input.is_idle() && self.levels.call.is_none() => {
+                self.clipboard_refresh = true;
+                self.set_page(Page::Clipboard);
+            }
+            Page::Clipboard => {
+                self.clipboard_refresh = true;
+                self.page_touched_at = self.now;
+            }
+            _ => {}
+        }
+    }
+
+    /// Asks the provider for the history when needed, and shows its answer.
+    fn advance_clipboard(&mut self, provider: Option<&DesktopProvider>) {
+        if self.clipboard_refresh {
+            self.clipboard_refresh = false;
+            dispatch_desktop(provider, DesktopAction::ListClipboard);
+        }
+        if self.stock.page() == Page::Clipboard {
+            let history = crate::desktop_provider::clipboard_history();
+            if history != self.system.clipboard {
+                self.system.clipboard = history;
                 self.dirty = true;
             }
         }
@@ -1428,6 +1494,7 @@ impl RendererSession {
     fn set_desktop_state(&mut self, state: DesktopState) -> Result<(), BuiltinRendererError> {
         self.sync_app_icons();
         self.note_call(state.call);
+        self.note_selection(state.selection);
         // Display power follows the desktop immediately, even under an active
         // touch: a dark panel must not keep showing controls.
         if self.display_off != state.display_off {
@@ -2114,7 +2181,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleCamera
         | StockAction::SetPowerProfile(_)
         | StockAction::ToggleFullCharge
-        | StockAction::SetTheme(_) => return None,
+        | StockAction::SetTheme(_)
+        | StockAction::CopyClipboard(_) => return None,
     })
 }
 

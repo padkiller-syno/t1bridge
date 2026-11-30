@@ -40,6 +40,7 @@ pub(crate) enum Symbol {
     HangUp,
     Camera,
     CameraOff,
+    Clipboard,
 }
 
 /// Horizontal placement of a text run inside its bounds.
@@ -321,6 +322,7 @@ pub(crate) fn draw_symbol(
         Symbol::HangUp => stock_icons::HANG_UP,
         Symbol::Camera => stock_icons::CAMERA,
         Symbol::CameraOff => stock_icons::CAMERA_OFF,
+        Symbol::Clipboard => stock_icons::CLIPBOARD,
     };
     draw_label(frame, bounds, mask, color)
 }
