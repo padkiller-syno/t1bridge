@@ -49,6 +49,16 @@ pub(crate) enum Symbol {
     Queue,
     Radio,
     More,
+    Calendar,
+    WeatherClear,
+    WeatherClearNight,
+    WeatherFewClouds,
+    WeatherFewCloudsNight,
+    WeatherOvercast,
+    WeatherFog,
+    WeatherShowers,
+    WeatherSnow,
+    WeatherStorm,
 }
 
 /// Horizontal placement of a text run inside its bounds.
@@ -339,6 +349,16 @@ pub(crate) fn draw_symbol(
         Symbol::Queue => stock_icons::QUEUE,
         Symbol::Radio => stock_icons::RADIO,
         Symbol::More => stock_icons::MORE,
+        Symbol::Calendar => stock_icons::CALENDAR,
+        Symbol::WeatherClear => stock_icons::WEATHER_CLEAR,
+        Symbol::WeatherClearNight => stock_icons::WEATHER_CLEAR_NIGHT,
+        Symbol::WeatherFewClouds => stock_icons::WEATHER_FEW_CLOUDS,
+        Symbol::WeatherFewCloudsNight => stock_icons::WEATHER_FEW_CLOUDS_NIGHT,
+        Symbol::WeatherOvercast => stock_icons::WEATHER_OVERCAST,
+        Symbol::WeatherFog => stock_icons::WEATHER_FOG,
+        Symbol::WeatherShowers => stock_icons::WEATHER_SHOWERS,
+        Symbol::WeatherSnow => stock_icons::WEATHER_SNOW,
+        Symbol::WeatherStorm => stock_icons::WEATHER_STORM,
     };
     draw_label(frame, bounds, mask, color)
 }

@@ -19,6 +19,7 @@ use t1_touchbar_hw::wire::{
 };
 
 use crate::desktop_provider::{
+    IdleLevel,
     DesktopAction, DesktopCapabilities, DesktopProvider, DesktopState, OutputKind,
 };
 use crate::framebuffer::Xrgb8888Frame;
@@ -471,6 +472,14 @@ struct RendererSession {
     dirty: bool,
     /// Last battery reading (see [`BATTERY_INTERVAL`]).
     battery_sampled_at: Option<Duration>,
+    /// `t1-agenda` file (next appointment, weather) for the main page.
+    agenda: crate::agenda::AgendaReader,
+    /// Desktop inactivity level from the last desktop state.
+    desktop_idle: IdleLevel,
+    /// Last contact on the bar; `None` until the first tick (counts as now).
+    touched_at: Option<Duration>,
+    /// Panel level applied: dimmed after a minute, dark after three.
+    panel: IdleLevel,
     in_flight: Option<InFlightFrame>,
     next_frame_id: u64,
     request_ids: RequestIds,
@@ -550,6 +559,10 @@ impl RendererSession {
             presented: Vec::new(),
             dirty: true,
             battery_sampled_at: None,
+            agenda: crate::agenda::AgendaReader::new(),
+            desktop_idle: IdleLevel::Active,
+            touched_at: None,
+            panel: IdleLevel::Active,
             in_flight: None,
             next_frame_id: FIRST_FRAME_ID,
             request_ids,
@@ -719,9 +732,15 @@ impl RendererSession {
         &mut self,
         mut frame: WireInputFrame,
     ) -> Result<InputOutcome, BuiltinRendererError> {
-        if self.display_off || self.input.wait_for_touch_release {
-            self.input.wait_for_touch_release = frame.contacts.iter().any(|contact| contact.tip);
+        let touching = frame.contacts.iter().any(|contact| contact.tip);
+        // a dark (idle) panel wakes on the first contact, which presses nothing
+        if self.display_off || self.panel == IdleLevel::Off || self.input.wait_for_touch_release {
+            self.input.wait_for_touch_release = touching;
             frame.contacts.clear();
+        }
+        if touching {
+            self.touched_at = Some(self.now);
+            self.advance_idle(self.now);
         }
         self.input.ingest_at(&frame, self.overlay_state, self.now)
     }
@@ -1147,7 +1166,7 @@ impl RendererSession {
     }
 
     fn render(&mut self) -> Result<(), BuiltinRendererError> {
-        if self.display_off {
+        if self.display_off || self.panel == IdleLevel::Off {
             self.frame.as_mut_slice().fill(0);
             return Ok(());
         }
@@ -1203,7 +1222,8 @@ impl RendererSession {
         if let Some(view) = &touch_view {
             draw_touch_context(&mut frame, view).map_err(|_| BuiltinRendererError::Frame)?;
         }
-        self.touch_id
+        let rendered = self
+            .touch_id
             .render_with_progress(
                 &mut frame,
                 self.overlay_visual_state,
@@ -1211,7 +1231,11 @@ impl RendererSession {
                     .then_some(self.enrollment_progress_visual),
                 self.overlay_opacity,
             )
-            .map_err(|_| BuiltinRendererError::Frame)
+            .map_err(|_| BuiltinRendererError::Frame);
+        if self.panel == IdleLevel::Dim {
+            dim_frame(self.frame.as_mut_slice());
+        }
+        rendered
     }
 
     fn set_overlay(&mut self, state: Option<OverlayState>, progress: Option<u8>) {
@@ -1259,6 +1283,7 @@ impl RendererSession {
         provider: Option<&DesktopProvider>,
     ) -> Result<(), BuiltinRendererError> {
         self.now = now;
+        self.advance_idle(now);
         self.advance_overlay_fade(now);
         self.advance_enrollment_progress(now);
         self.advance_track(now);
@@ -1306,6 +1331,24 @@ impl RendererSession {
                 self.touch_attempt_start = self.now;
             }
             _ => {}
+        }
+    }
+
+    /// Panel level from the desktop and bar inactivity: the most awake wins, and a
+    /// Touch ID request always lights the panel. Redraws only on a change.
+    fn advance_idle(&mut self, now: Duration) {
+        let touched_at = *self.touched_at.get_or_insert(now);
+        let level = if self.overlay_state.is_some() {
+            IdleLevel::Active
+        } else {
+            self.desktop_idle.min(IdleLevel::after(now.saturating_sub(touched_at)))
+        };
+        if level != self.panel {
+            if level == IdleLevel::Off {
+                self.input.cancel_touches();
+            }
+            self.panel = level;
+            self.dirty = true;
         }
     }
 
@@ -1664,7 +1707,7 @@ impl RendererSession {
             Page::Main => SYSTEM_METER_INTERVAL,
             _ => return,
         };
-        if self.display_off || self.input.fn_pressed() {
+        if self.display_off || self.panel == IdleLevel::Off || self.input.fn_pressed() {
             return;
         }
         if self
@@ -1673,21 +1716,32 @@ impl RendererSession {
         {
             return;
         }
-        let sampler = self.sampler.get_or_insert_with(SystemSampler::discover);
         let before = self.system.clone();
-        // the battery only on the system page, and at most every BATTERY_INTERVAL
-        let battery = self.stock.page() == Page::System
-            && self.battery_sampled_at.is_none_or(|at| now.saturating_sub(at) >= BATTERY_INTERVAL);
-        if battery {
-            self.battery_sampled_at = Some(now);
+        let main = self.stock.page() == Page::Main;
+        if main {
+            // a stat every tick, a parse only when `t1-agenda` rewrote its file
+            self.system.agenda = self.agenda.read();
         }
-        sampler.sample(&mut self.system, battery);
+        // the main page shows the agenda when there is one: no CPU sampling there,
+        // the meter (and its history) belongs to the system page
+        if !main || self.system.agenda.is_empty() {
+            let sampler = self.sampler.get_or_insert_with(SystemSampler::discover);
+            // the battery only on the system page, and at most every BATTERY_INTERVAL
+            let battery = self.stock.page() == Page::System
+                && self.battery_sampled_at.is_none_or(|at| now.saturating_sub(at) >= BATTERY_INTERVAL);
+            if battery {
+                self.battery_sampled_at = Some(now);
+            }
+            sampler.sample(&mut self.system, battery);
+        }
         self.system.now_playing = crate::native_status::now_playing();
         // while a player plays, the meter shows its cover (or thumbnail) and track;
         // it opens the Plexamp page when that player is Plexamp
         let reading = self.levels.playing == Some(true) && self.system.now_playing.is_some();
         let plexamp = reading && crate::native_status::plexamp();
-        let stock = self.stock.with_plexamp(plexamp).with_reading(reading);
+        // no player: the forecast takes the media keys' place on the main page
+        let forecast = !self.system.agenda.forecast.is_empty();
+        let stock = self.stock.with_plexamp(plexamp).with_reading(reading).with_forecast(forecast);
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
             self.input.set_stock(stock);
@@ -1716,6 +1770,7 @@ impl RendererSession {
     }
 
     fn set_desktop_state(&mut self, state: DesktopState) -> Result<(), BuiltinRendererError> {
+        self.desktop_idle = state.idle;
         self.sync_app_icons();
         self.note_call(state.call);
         self.note_selection(state.selection);
@@ -1771,7 +1826,10 @@ impl RendererSession {
         )
         .with_page(self.stock.page())
         .with_call(self.levels.call.is_some())
-        .with_audio_open(self.stock.audio_open());
+        .with_audio_open(self.stock.audio_open())
+        // kept across a rebuild (a player appearing): no media keys flash meanwhile
+        .with_reading(self.stock.reading())
+        .with_forecast(self.stock.forecast());
         self.stock = stock;
         self.input.set_stock(stock);
         self.adopt_levels(state);
@@ -2455,6 +2513,14 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
 /// Damage of `current` against the previously presented pixels: `None` when
 /// nothing changed, an empty list (whole display) without a previous frame,
 /// otherwise the one rectangle bounding every changed pixel.
+/// Idle dimming: the OLED panel draws power per lit pixel, so the frame itself
+/// is darkened (to 30 %) rather than a backlight.
+fn dim_frame(pixels: &mut [u8]) {
+    for byte in pixels {
+        *byte = u8::try_from(u16::from(*byte) * 77 / 255).unwrap_or(0);
+    }
+}
+
 fn frame_damage(
     presented: &[u8],
     current: &[u8],
@@ -2501,6 +2567,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     mod display_power;
+    mod idle_panel;
 
     fn dimensions() -> DisplayDimensions {
         DisplayDimensions::new(130, 20).expect("valid synthetic dimensions")

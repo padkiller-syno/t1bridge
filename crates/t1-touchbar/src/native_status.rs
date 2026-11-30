@@ -38,7 +38,7 @@ use zbus::blocking::fdo::{DBusProxy, PropertiesProxy};
 use zbus::names::InterfaceName;
 use zbus::zvariant::OwnedValue;
 
-use crate::desktop_provider::{DesktopCapabilities, DesktopState, OutputKind};
+use crate::desktop_provider::{DesktopCapabilities, DesktopState, IdleLevel, OutputKind};
 use crate::stock_slice::{CallApp, ColorTheme, PowerProfile};
 
 const DBUS_TIMEOUT: Duration = Duration::from_millis(300);
@@ -182,6 +182,7 @@ impl NativeStatus {
                 .map(|limit| limit == 0 || limit >= 100),
             theme: self.theme(),
             headset_battery: headset_battery(Path::new(POWER_SUPPLY_CLASS)),
+            idle: self.idle(),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -218,6 +219,25 @@ impl NativeStatus {
             return state.trim() == "camera";
         }
         read_number(std::path::Path::new("/sys/module/uvcvideo/refcnt")).is_some_and(|count| count > 0)
+    }
+
+    /// GNOME idle monitor (keyboard, pointer, keys sent by the bar): inactivity as a
+    /// panel level; `Active` when it cannot be read (KDE, Mutter missing).
+    fn idle(&mut self) -> IdleLevel {
+        if self.kde() {
+            return IdleLevel::Active;
+        }
+        self.bus
+            .call_method(
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "GetIdletime",
+                &(),
+            )
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<u64>().ok())
+            .map_or(IdleLevel::Active, |millis| IdleLevel::after(Duration::from_millis(millis)))
     }
 
     /// Mutter reports the desktop display powered down (`PowerSaveMode` ≠ 0).

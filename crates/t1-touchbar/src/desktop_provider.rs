@@ -111,6 +111,36 @@ pub struct DesktopState {
     pub selection: u64,
     /// Battery of a headset in percent (`hsbat=`); absent without one.
     pub headset_battery: Option<u8>,
+    /// Desktop inactivity (GNOME idle monitor) as a Touch Bar panel level.
+    pub idle: IdleLevel,
+}
+
+/// Panel level after inactivity: dimmed, then dark. Ordered from the most awake.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum IdleLevel {
+    #[default]
+    Active,
+    Dim,
+    Off,
+}
+
+/// Inactivity before the panel is dimmed.
+pub const IDLE_DIM_AFTER: Duration = Duration::from_secs(60);
+/// Inactivity before the panel goes dark.
+pub const IDLE_OFF_AFTER: Duration = Duration::from_secs(180);
+
+impl IdleLevel {
+    /// Level for an inactivity of `idle`.
+    #[must_use]
+    pub fn after(idle: Duration) -> Self {
+        if idle >= IDLE_OFF_AFTER {
+            Self::Off
+        } else if idle >= IDLE_DIM_AFTER {
+            Self::Dim
+        } else {
+            Self::Active
+        }
+    }
 }
 
 /// Where the default sink plays.
@@ -910,6 +940,7 @@ mod tests {
                 theme: Some(crate::stock_slice::ColorTheme::Dark),
                 selection: 0,
                 headset_battery: Some(64),
+                idle: IdleLevel::Active,
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,
