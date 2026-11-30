@@ -24,6 +24,7 @@ use crate::desktop_provider::{
 use crate::framebuffer::Xrgb8888Frame;
 use crate::gesture::{DisplayContact, GestureEngine, GestureSettings};
 use crate::overlay_state::{OverlayState, OverlayWatcher};
+use crate::player::PlayerOp;
 use crate::stock_art::AppIcon;
 use crate::stock_slice::{
     AUDIO_OPEN,
@@ -64,6 +65,14 @@ const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const APPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Clipboard page opened by a text selection (or by hand) closes after this.
 const CLIPBOARD_PAGE_TIMEOUT: Duration = Duration::from_secs(8);
+/// The Plexamp page stays a while (it is watched); its options and queue less.
+const PLAYER_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Plexamp polled this often while one of its pages is shown.
+const PLAYER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// On the main bar (cover, title and progress of the meter), less often.
+const PLAYER_MAIN_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// After a command, the next poll comes sooner (Plexamp answers in ~0.3 s).
+const PLAYER_COMMAND_POLL: Duration = Duration::from_millis(450);
 /// Selection changes this soon after a copy-back are ignored (clipboard/selection sync).
 /// Unfolding (and folding) of the main-page volume.
 const AUDIO_ANIMATION: Duration = Duration::from_millis(180);
@@ -368,6 +377,10 @@ fn desktop_stock_capabilities(state: DesktopState) -> StockCapabilities {
     capabilities
 }
 
+const fn is_player_page(page: Page) -> bool {
+    matches!(page, Page::Player | Page::PlayerMenu | Page::PlayerQueue)
+}
+
 fn dispatch_desktop(provider: Option<&DesktopProvider>, action: DesktopAction) {
     if let Some(provider) = provider {
         let _ = provider.dispatch(action);
@@ -419,6 +432,9 @@ struct RendererSession {
     /// The clipboard history must be read again (page opened, new selection).
     clipboard_refresh: bool,
     clipboard_copied_at: Option<Duration>,
+    /// Next Plexamp poll (`None` = now) and the moment the shown state arrived.
+    player_poll_at: Option<Duration>,
+    player_received_at: Duration,
     call_shown_seconds: u32,
     /// Main-page volume: animation start value, target and start time, last touch.
     audio_from: u16,
@@ -497,6 +513,8 @@ impl RendererSession {
             selection_seen: None,
             clipboard_refresh: false,
             clipboard_copied_at: None,
+            player_poll_at: None,
+            player_received_at: Duration::ZERO,
             call_shown_seconds: 0,
             audio_from: 0,
             audio_target: 0,
@@ -843,6 +861,9 @@ impl RendererSession {
                 if page == Page::Clipboard {
                     self.clipboard_refresh = true;
                 }
+                if is_player_page(page) && !is_player_page(self.stock.page()) {
+                    self.player_poll_at = None;
+                }
                 self.set_page(page);
                 Ok(())
             }
@@ -858,7 +879,11 @@ impl RendererSession {
                 if self.stock.page() == Page::Call {
                     self.call_dismissed = true;
                 }
-                self.set_page(Page::Main);
+                let back = match self.stock.page() {
+                    Page::PlayerMenu | Page::PlayerQueue => Page::Player,
+                    _ => Page::Main,
+                };
+                self.set_page(back);
                 Ok(())
             }
             StockAction::ToggleCamera => {
@@ -947,8 +972,95 @@ impl RendererSession {
                 dispatch_desktop(provider, DesktopAction::ToggleFullCharge);
                 Ok(())
             }
+            StockAction::Player(op) => {
+                self.player_command(op, provider);
+                Ok(())
+            }
+            StockAction::PlayerJump(index) => {
+                if let Some(entry) = self.system.player.queue.get(usize::from(index)) {
+                    let id = entry.id;
+                    self.player_command(PlayerOp::Jump(id), provider);
+                    self.set_page(Page::Player);
+                }
+                Ok(())
+            }
             StockAction::Escape | StockAction::Function(_) => unreachable!(),
         }
+    }
+
+    /// Sends a Plexamp command, shows its expected effect at once (the next
+    /// polls confirm it) and polls again soon.
+    fn player_command(&mut self, op: PlayerOp, provider: Option<&DesktopProvider>) {
+        let player = &mut self.system.player;
+        if !player.present {
+            return;
+        }
+        let needs_server = matches!(op, PlayerOp::Love | PlayerOp::Radio | PlayerOp::Jump(_));
+        if needs_server && !player.server {
+            return;
+        }
+        match op {
+            PlayerOp::PlayPause => {
+                // freeze or restart the interpolated clock where it is
+                player.time_ms = self.system.player_position_ms;
+                player.playing = !player.playing;
+                self.player_received_at = self.now;
+            }
+            PlayerOp::Love => player.loved = !player.loved,
+            PlayerOp::Shuffle => player.shuffle = !player.shuffle,
+            PlayerOp::Repeat => {
+                player.repeat = match player.repeat {
+                    crate::player::Repeat::Off => crate::player::Repeat::All,
+                    crate::player::Repeat::All => crate::player::Repeat::One,
+                    crate::player::Repeat::One => crate::player::Repeat::Off,
+                };
+            }
+            PlayerOp::Seek(permille) => {
+                player.time_ms = player.duration_ms * u64::from(permille.min(1_000)) / 1_000;
+                self.system.player_position_ms = player.time_ms;
+                self.player_received_at = self.now;
+            }
+            PlayerOp::Radio => self.set_page(Page::Player),
+            PlayerOp::Next | PlayerOp::Previous | PlayerOp::Jump(_) => {}
+        }
+        dispatch_desktop(provider, DesktopAction::PlayerCommand(op));
+        self.player_poll_at = Some(self.now + PLAYER_COMMAND_POLL);
+        self.dirty = true;
+    }
+
+    /// While a Plexamp page is shown (every second), or the main-bar meter shows
+    /// a Plexamp track (every three): polls the state, takes the answers, and
+    /// moves the shown position between two polls.
+    fn advance_player(&mut self, now: Duration, provider: Option<&DesktopProvider>) {
+        let page = self.stock.page();
+        let main = page == Page::Main && !self.stock.apps_open() && self.stock.plexamp();
+        if !(is_player_page(page) || main) || self.display_off || self.input.fn_pressed() {
+            return;
+        }
+        if self.player_poll_at.is_none_or(|at| now >= at) {
+            dispatch_desktop(provider, DesktopAction::PlayerState);
+            let interval = if main { PLAYER_MAIN_POLL_INTERVAL } else { PLAYER_POLL_INTERVAL };
+            self.player_poll_at = Some(now + interval);
+        }
+        if let Some(info) = crate::player::take() {
+            if info != self.system.player {
+                self.system.player = info;
+                self.dirty = true;
+            }
+            self.player_received_at = now;
+        }
+        let player = &self.system.player;
+        let elapsed = if player.playing {
+            u64::try_from(now.saturating_sub(self.player_received_at).as_millis()).unwrap_or(0)
+        } else {
+            0
+        };
+        let position = (player.time_ms + elapsed).min(player.duration_ms);
+        // one redraw a second (time shown, gauge and waveform follow)
+        if position / 1_000 != self.system.player_position_ms / 1_000 {
+            self.dirty = true;
+        }
+        self.system.player_position_ms = position;
     }
 
     fn send_hardware_action(
@@ -1136,6 +1248,7 @@ impl RendererSession {
         self.advance_audio(now);
         self.advance_call(now);
         self.advance_clipboard(provider);
+        self.advance_player(now, provider);
         self.advance_system(now);
         if !self.display_off
             && !self.input.wait_for_touch_release
@@ -1401,6 +1514,8 @@ impl RendererSession {
             Page::Volume | Page::Lights => Some(PAGE_TIMEOUT),
             Page::System => Some(SYSTEM_PAGE_TIMEOUT),
             Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
+            Page::Player => Some(PLAYER_PAGE_TIMEOUT),
+            Page::PlayerMenu | Page::PlayerQueue => Some(CLIPBOARD_PAGE_TIMEOUT),
             _ => None,
         };
         if timeout.is_some_and(|timeout| {
@@ -1535,6 +1650,15 @@ impl RendererSession {
         let before = self.system.clone();
         sampler.sample(&mut self.system);
         self.system.now_playing = crate::native_status::now_playing();
+        // the meter opens the Plexamp page while it shows a Plexamp track
+        let plexamp = crate::native_status::plexamp()
+            && self.levels.playing == Some(true)
+            && self.system.now_playing.is_some();
+        let stock = self.stock.with_plexamp(plexamp);
+        if stock != self.stock && self.input.is_idle() {
+            self.stock = stock;
+            self.input.set_stock(stock);
+        }
         self.system_sampled_at = Some(now);
         self.dirty |= self.system != before;
     }
@@ -2253,7 +2377,9 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::SetTheme(_)
         | StockAction::CopyClipboard(_)
         | StockAction::ExpandAudio
-        | StockAction::TogglePower => return None,
+        | StockAction::TogglePower
+        | StockAction::Player(_)
+        | StockAction::PlayerJump(_) => return None,
     })
 }
 

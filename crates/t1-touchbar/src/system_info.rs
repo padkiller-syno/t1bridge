@@ -46,6 +46,10 @@ pub struct SystemInfo {
     pub now_playing: Option<String>,
     /// Clipboard history, newest first (provider `clip-list`), filled by the renderer.
     pub clipboard: Vec<String>,
+    /// Plexamp state (provider `plex-state`), filled by the renderer on the player pages.
+    pub player: crate::player::PlayerInfo,
+    /// Track position shown, interpolated by the renderer between two polls (ms).
+    pub player_position_ms: u64,
 }
 
 impl SystemInfo {

@@ -27,6 +27,9 @@ const CLIPBOARD_OUTPUT_LIMIT: usize = 4_096;
 const CLIPBOARD_DEADLINE: Duration = Duration::from_millis(1_500);
 /// Entries kept from `clip-list` (the clipboard page shows four).
 pub const CLIPBOARD_ENTRIES: usize = 4;
+/// `plex-state`: Plexamp state lines (`t1-plexamp state`, at most 4 KiB).
+const PLAYER_OUTPUT_LIMIT: usize = 4_096;
+const PLAYER_DEADLINE: Duration = Duration::from_millis(2_500);
 const CALL_DEADLINE: Duration = Duration::from_millis(500);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const WAIT_INTERVAL: Duration = Duration::from_millis(5);
@@ -151,6 +154,11 @@ pub enum DesktopAction {
     ListClipboard,
     /// Makes this history entry (0 = newest) the clipboard content again (`clip-copy`).
     CopyClipboard(u8),
+    /// Reads the Plexamp state (`plex-state`); the result is published for
+    /// [`crate::player::take`].
+    PlayerState,
+    /// Plexamp command (`plex-cmd`), detached by the provider.
+    PlayerCommand(crate::player::PlayerOp),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,6 +321,7 @@ const fn is_absolute(action: DesktopAction) -> bool {
         DesktopAction::SetVolume(_)
             | DesktopAction::SetDisplayBrightness(_)
             | DesktopAction::SetKeyboardBacklight(_)
+            | DesktopAction::PlayerState
     )
 }
 
@@ -332,6 +341,7 @@ fn provider_worker(
     native: bool,
 ) {
     let mut available = None;
+    let mut covers = crate::player::CoverCache::default();
     // In-process status (no script spawned every second); the script's `status`
     // remains the fallback whenever the native source has no answer.
     let mut native = native
@@ -366,6 +376,17 @@ fn provider_worker(
                 }
                 break;
             };
+            if action == DesktopAction::PlayerState {
+                let output = run_provider_limited(
+                    path,
+                    &["v1", "plex-state"],
+                    Some(PLAYER_OUTPUT_LIMIT),
+                    PLAYER_DEADLINE,
+                )
+                .unwrap_or_default();
+                crate::player::publish(crate::player::parse(&output, &mut covers));
+                continue;
+            }
             if action == DesktopAction::ListClipboard {
                 publish_clipboard(query_clipboard(path).unwrap_or_default());
                 continue;
@@ -559,6 +580,17 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::CopyClipboard(index)) => {
             arguments.push(OsString::from("clip-copy"));
             arguments.push(OsString::from(index.to_string()));
+        }
+        ProviderOperation::Desktop(DesktopAction::PlayerState) => {
+            arguments.push(OsString::from("plex-state"));
+        }
+        ProviderOperation::Desktop(DesktopAction::PlayerCommand(op)) => {
+            let (name, argument) = op.arguments();
+            arguments.push(OsString::from("plex-cmd"));
+            arguments.push(OsString::from(name));
+            if let Some(argument) = argument {
+                arguments.push(OsString::from(argument));
+            }
         }
         ProviderOperation::NotifyRendererFallback(reason) => {
             arguments.push(OsString::from("notify-renderer-fallback"));
