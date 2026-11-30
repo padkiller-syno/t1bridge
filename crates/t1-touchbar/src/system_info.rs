@@ -38,6 +38,8 @@ pub struct SystemInfo {
     pub gpu_temperature_c: Option<u16>,
     /// Radeon load (`gpu_busy_percent`, 0..=100).
     pub gpu_busy_percent: Option<u8>,
+    /// Radeon VRAM used and total in MiB (`mem_info_vram_used` / `_total`).
+    pub vram_mib: Option<(u32, u32)>,
     /// Network throughput of the physical interfaces in bytes per second (received, sent).
     pub network_bytes_per_second: Option<(u64, u64)>,
     /// « Title — Artist » of the playing track (MPRIS), filled by the renderer.
@@ -64,6 +66,8 @@ pub struct SystemSampler {
     gpu_level: Option<PathBuf>,
     gpu_temperature: Option<PathBuf>,
     gpu_busy: Option<PathBuf>,
+    /// `mem_info_vram_used` and `mem_info_vram_total` of the Radeon.
+    gpu_vram: Option<(PathBuf, PathBuf)>,
     battery: Option<PathBuf>,
     /// Mains supply `online` attribute (`ADP1` on the T1, `macsmc-ac` on the T2).
     mains_online: Option<PathBuf>,
@@ -114,6 +118,8 @@ impl SystemSampler {
                     sampler.gpu_level = Some(level);
                     let busy = device.join("gpu_busy_percent");
                     sampler.gpu_busy = busy.exists().then_some(busy);
+                    let (used, total) = (device.join("mem_info_vram_used"), device.join("mem_info_vram_total"));
+                    sampler.gpu_vram = (used.exists() && total.exists()).then_some((used, total));
                     break;
                 }
             }
@@ -187,6 +193,10 @@ impl SystemSampler {
             .as_deref()
             .and_then(read_number)
             .and_then(|percent| u8::try_from(percent.clamp(0, 100)).ok());
+        info.vram_mib = self.gpu_vram.as_ref().and_then(|(used, total)| {
+            let mib = |path: &Path| read_number(path).and_then(|bytes| u32::try_from(bytes / 1_048_576).ok());
+            Some((mib(used)?, mib(total)?)).filter(|(_, total)| *total > 0)
+        });
         info.battery = self
             .battery
             .as_deref()
