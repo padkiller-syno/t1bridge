@@ -26,6 +26,7 @@ use crate::gesture::{DisplayContact, GestureEngine, GestureSettings};
 use crate::overlay_state::{OverlayState, OverlayWatcher};
 use crate::stock_art::AppIcon;
 use crate::stock_slice::{
+    AUDIO_OPEN,
     AudioOutput, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
     StockLevels,
 };
@@ -64,6 +65,10 @@ const APPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Clipboard page opened by a text selection (or by hand) closes after this.
 const CLIPBOARD_PAGE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Selection changes this soon after a copy-back are ignored (clipboard/selection sync).
+/// Unfolding (and folding) of the main-page volume.
+const AUDIO_ANIMATION: Duration = Duration::from_millis(180);
+/// The unfolded volume folds back once left untouched this long.
+const AUDIO_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIPBOARD_COPY_QUIET: Duration = Duration::from_secs(2);
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
@@ -415,6 +420,11 @@ struct RendererSession {
     clipboard_refresh: bool,
     clipboard_copied_at: Option<Duration>,
     call_shown_seconds: u32,
+    /// Main-page volume: animation start value, target and start time, last touch.
+    audio_from: u16,
+    audio_target: u16,
+    audio_animated_at: Duration,
+    audio_touched_at: Duration,
     touch_context: Option<TouchIdContext>,
     touch_misses: u8,
     touch_attempt_start: Duration,
@@ -488,6 +498,10 @@ impl RendererSession {
             clipboard_refresh: false,
             clipboard_copied_at: None,
             call_shown_seconds: 0,
+            audio_from: 0,
+            audio_target: 0,
+            audio_animated_at: Duration::ZERO,
+            audio_touched_at: Duration::ZERO,
             touch_context: None,
             touch_misses: 0,
             touch_attempt_start: Duration::ZERO,
@@ -832,6 +846,10 @@ impl RendererSession {
                 self.set_page(page);
                 Ok(())
             }
+            StockAction::ExpandAudio => {
+                self.animate_audio(AUDIO_OPEN);
+                Ok(())
+            }
             StockAction::ClosePage => {
                 if self.stock.page() == Page::Call {
                     self.call_dismissed = true;
@@ -1111,6 +1129,7 @@ impl RendererSession {
         self.advance_touch_timer();
         self.advance_gauges(now);
         self.advance_page(now);
+        self.advance_audio(now);
         self.advance_call(now);
         self.advance_clipboard(provider);
         self.advance_system(now);
@@ -1305,10 +1324,54 @@ impl RendererSession {
             || self.shown_levels.display_brightness != self.levels.display_brightness
             || self.shown_levels.keyboard_backlight != self.levels.keyboard_backlight
             || self.shown_levels.volume != self.levels.volume
+            || self.stock.audio_open() != self.audio_target
+    }
+
+    /// Starts unfolding (`AUDIO_OPEN`) or folding (0) the main-page volume.
+    fn animate_audio(&mut self, target: u16) {
+        self.audio_from = self.stock.audio_open();
+        self.audio_target = target;
+        self.audio_animated_at = self.now;
+        self.audio_touched_at = self.now;
+        self.dirty = true;
+    }
+
+    /// Eases the main-page volume toward its target (layout changes wait for the
+    /// finger to lift), and folds it back once left untouched.
+    fn advance_audio(&mut self, now: Duration) {
+        if self.audio_target == AUDIO_OPEN {
+            if !self.input.is_idle() {
+                self.audio_touched_at = now;
+            } else if now.saturating_sub(self.audio_touched_at) >= AUDIO_OPEN_TIMEOUT {
+                self.animate_audio(0);
+            }
+        }
+        let current = self.stock.audio_open();
+        if current == self.audio_target || !self.input.is_idle() {
+            return;
+        }
+        let duration = AUDIO_ANIMATION.as_nanos().max(1);
+        let elapsed = now.saturating_sub(self.audio_animated_at).as_nanos().min(duration);
+        // ease-out cubic: fast start, soft landing
+        #[allow(clippy::cast_precision_loss)]
+        let t = elapsed as f64 / duration as f64;
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let (from, target) = (f64::from(self.audio_from), f64::from(self.audio_target));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let value = (from + (target - from) * eased).round() as u16;
+        let value = if elapsed >= duration { self.audio_target } else { value };
+        let stock = self.stock.with_audio_open(value);
+        if stock != self.stock {
+            self.stock = stock;
+            self.input.set_stock(stock);
+            self.dirty = true;
+        }
     }
 
     fn set_page(&mut self, page: Page) {
-        let stock = self.stock.with_page(page);
+        // any page change folds the main-page volume at once
+        self.audio_target = 0;
+        let stock = self.stock.with_page(page).with_audio_open(0);
         if stock != self.stock {
             self.stock = stock;
             self.input.set_stock(stock);
@@ -1546,7 +1609,8 @@ impl RendererSession {
             self.stock.apps_open(),
         )
         .with_page(self.stock.page())
-        .with_call(self.levels.call.is_some());
+        .with_call(self.levels.call.is_some())
+        .with_audio_open(self.stock.audio_open());
         self.stock = stock;
         self.input.set_stock(stock);
         self.adopt_levels(state);
@@ -1594,6 +1658,7 @@ impl RendererSession {
             power_profile: state.power_profile,
             full_charge: state.full_charge,
             theme: state.theme,
+            headset_battery: state.headset_battery,
         };
         if self.levels != levels {
             self.levels = levels;
@@ -2182,7 +2247,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::SetPowerProfile(_)
         | StockAction::ToggleFullCharge
         | StockAction::SetTheme(_)
-        | StockAction::CopyClipboard(_) => return None,
+        | StockAction::CopyClipboard(_)
+        | StockAction::ExpandAudio => return None,
     })
 }
 
@@ -2981,7 +3047,8 @@ mod tests {
             dimensions.height(),
             StockCapabilities::AUDIO,
         )
-        .unwrap();
+        .unwrap()
+        .with_page(Page::Volume);
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
         let tap =
             |interpreter: &mut InputInterpreter, id: u8, at_ms: u64, x: u32, fn_pressed: bool| {
@@ -2999,10 +3066,11 @@ mod tests {
                     .expect("release")
                     .actions
             };
-        // mute key (native 1 542..1 682 → 92..100 of 130): one finger seen as three contacts, then a new press
+        // mute key of the volume page (native 278..418 → 17..25 of 130): one finger seen as
+        // three contacts, then a new press
         let mut mutes = 0;
         for (id, at_ms) in [(1, 0), (2, 120), (3, 260), (4, 900)] {
-            mutes += tap(&mut interpreter, id, at_ms, 96, false)
+            mutes += tap(&mut interpreter, id, at_ms, 21, false)
                 .iter()
                 .filter(|action| **action == StockAction::ToggleMute)
                 .count();

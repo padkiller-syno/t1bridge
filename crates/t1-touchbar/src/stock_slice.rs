@@ -231,6 +231,8 @@ pub struct StockLevels {
     pub camera_blocked: bool,
     /// Desktop colour theme; `None` when it cannot be read.
     pub theme: Option<ColorTheme>,
+    /// Battery of the headset (USB dongle) in percent; `None` without one.
+    pub headset_battery: Option<u8>,
 }
 
 /// Application recognised from the stream recording the microphone.
@@ -403,6 +405,8 @@ pub enum StockAction {
     SetTheme(ColorTheme),
     /// Makes this clipboard history entry (0 = newest) the clipboard content again.
     CopyClipboard(u8),
+    /// Unfolds the compact volume key of the main page (mute, slider, output).
+    ExpandAudio,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -446,8 +450,9 @@ enum Item {
     ClipboardKey,
     /// Clipboard history entry (0 = newest).
     ClipEntry(u8),
-    LightsDisplay,
-    LightsKeyboard,
+    /// One key for both lights: a tap opens the lights page, a drag on the
+    /// left (display) or right (keyboard) half sets that level.
+    Lights,
     MediaPrevious,
     MediaPlayPause,
     MediaNext,
@@ -455,6 +460,10 @@ enum Item {
     Mute,
     VolumePill,
     VolumeSlider,
+    /// Compact volume key of the main page; a tap unfolds it.
+    AudioKey,
+    /// Output (and headset battery) at the end of the unfolded volume: opens the volume page.
+    AudioMore,
     Output,
     Mic,
     Effects,
@@ -497,19 +506,31 @@ const fn slot(item: Item, x: u32, width: u32, group: u8) -> Slot {
     }
 }
 
-/// Escape, applications, lights, media, system meter, mute and volume.
-const MAIN_PAGE: [Slot; 10] = [
+/// Applications, lights, media and clipboard; the system meter and the volume
+/// follow (`StockBar::main_items`): compact volume key, or unfolded volume.
+const MAIN_PAGE: [Slot; 6] = [
     slot(Item::Apps, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::LightsDisplay, 278, 140, 1),
-    slot(Item::LightsKeyboard, 426, 140, 1),
-    slot(Item::MediaPrevious, 582, 152, 2),
-    slot(Item::MediaPlayPause, 742, 152, 2),
-    slot(Item::MediaNext, 902, 152, 2),
-    slot(Item::ClipboardKey, 1_070, 140, 3),
-    slot(Item::SystemMeter, 1_226, 300, 4),
-    slot(Item::Mute, 1_542, 140, 5),
-    slot(Item::VolumePill, 1_690, 480, 5),
+    slot(Item::Lights, 278, 280, 1),
+    slot(Item::MediaPrevious, 574, 152, 2),
+    slot(Item::MediaPlayPause, 734, 152, 2),
+    slot(Item::MediaNext, 894, 152, 2),
+    slot(Item::ClipboardKey, 1_062, 140, 3),
 ];
+/// System meter start; folded, it runs up to the compact volume key.
+const METER_X: u32 = 1_218;
+/// Right end of the volume area (end of the active surface).
+const AUDIO_RIGHT: u32 = 2_170;
+const AUDIO_COMPACT_WIDTH: u32 = 220;
+const AUDIO_MUTE_WIDTH: u32 = 140;
+const AUDIO_MORE_WIDTH: u32 = 150;
+const AUDIO_GAP: u32 = 8;
+const GROUP_GAP: u32 = 16;
+/// Below this width the shrinking meter is not drawn (unfolded volume).
+const METER_MIN_WIDTH: u32 = 80;
+/// Below this width the meter keeps its plate only (during the animation).
+const METER_CONTENT_WIDTH: u32 = 380;
+/// Unfolding in thousandths: 0 = compact key, 1000 = mute + slider + output.
+pub const AUDIO_OPEN: u16 = 1_000;
 
 /// Clipboard history: the four newest entries; a touch copies one back.
 const CLIPBOARD_PAGE: [Slot; 5] = [
@@ -650,6 +671,8 @@ pub struct StockBar {
     page: Page,
     /// A call is in progress: the main-page meter becomes a way back to the call page.
     call_active: bool,
+    /// Unfolding of the main-page volume (0 = compact key, `AUDIO_OPEN` = unfolded).
+    audio_open: u16,
 }
 
 impl StockBar {
@@ -671,6 +694,7 @@ impl StockBar {
                 app_count: 0,
                 page: Page::Main,
                 call_active: false,
+                audio_open: 0,
             })
         }
     }
@@ -712,6 +736,18 @@ impl StockBar {
             call_active: active,
             ..self
         }
+    }
+
+    /// Same bar with the main-page volume unfolded to `permille` thousandths.
+    #[must_use]
+    pub const fn with_audio_open(self, permille: u16) -> Self {
+        let audio_open = if permille > AUDIO_OPEN { AUDIO_OPEN } else { permille };
+        Self { audio_open, ..self }
+    }
+
+    #[must_use]
+    pub const fn audio_open(self) -> u16 {
+        self.audio_open
     }
 
     #[must_use]
@@ -859,6 +895,31 @@ impl StockBar {
             .into_iter()
             .find(|item| x >= item.bounds.x && x < item.bounds.x + item.bounds.width)?;
         match item.item {
+            Item::Lights => {
+                let half = item.bounds.width / 2;
+                let (start, capability) = if x < item.bounds.x + half {
+                    (item.bounds.x, StockCapabilities::DISPLAY_BRIGHTNESS)
+                } else {
+                    (item.bounds.x + half, StockCapabilities::KEYBOARD_BACKLIGHT)
+                };
+                if !self.capabilities.contains(capability) {
+                    return None;
+                }
+                // ends clamped (a margin on each side) so 0 and 100 are easy to reach
+                let margin = self.scaled_x(16).min(half / 4);
+                let start = start + margin;
+                let span = half.saturating_sub(2 * margin).max(1);
+                let value = u8::try_from(
+                    (u64::from(x.saturating_sub(start).min(span)) * 100 + u64::from(span) / 2)
+                        / u64::from(span),
+                )
+                .unwrap_or(100);
+                Some(if capability == StockCapabilities::DISPLAY_BRIGHTNESS {
+                    StockAction::SetDisplayBrightness(value)
+                } else {
+                    StockAction::SetKeyboardBacklight(value)
+                })
+            }
             Item::VolumePill => self.item_available(Item::VolumePill).then(|| {
                 StockAction::SetVolume(self.slider_value(item.bounds, x))
             }),
@@ -876,7 +937,7 @@ impl StockBar {
         Some(match item.item {
             Item::Apps => StockAction::ToggleApps,
             Item::Close => StockAction::ClosePage,
-            Item::LightsDisplay | Item::LightsKeyboard => StockAction::OpenPage(Page::Lights),
+            Item::Lights => StockAction::OpenPage(Page::Lights),
             Item::MediaPrevious => StockAction::MediaPrevious,
             Item::MediaPlayPause => StockAction::MediaPlayPause,
             Item::MediaNext => StockAction::MediaNext,
@@ -885,7 +946,8 @@ impl StockBar {
             Item::ClipboardKey => StockAction::OpenPage(Page::Clipboard),
             Item::ClipEntry(index) => StockAction::CopyClipboard(index),
             Item::Mute => StockAction::ToggleMute,
-            Item::VolumePill => StockAction::OpenPage(Page::Volume),
+            Item::VolumePill | Item::AudioMore => StockAction::OpenPage(Page::Volume),
+            Item::AudioKey => StockAction::ExpandAudio,
             Item::VolumeSlider => StockAction::SetVolume(self.slider_value(item.bounds, x)),
             Item::Output => StockAction::CycleOutput,
             Item::Mic => StockAction::ToggleMic,
@@ -1080,22 +1142,32 @@ impl StockBar {
                 }
             }
             Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
-            Item::LightsDisplay => {
-                let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { LABEL };
-                stock_art::draw_symbol(frame, bounds, Symbol::DisplayUp, color)?;
-                if let Some(level) = levels.display_brightness {
-                    let track = self.draw_gauge(frame, bounds, u16::from(level) * 10, GAUGE_FILL)?;
-                    if levels.auto_brightness == Some(false) {
-                        self.draw_manual_dot(frame, track)?;
+            Item::Lights => {
+                // display and keyboard side by side, each with its gauge, one tap target
+                let half = bounds.width / 2;
+                let display = Rectangle { width: half, ..bounds };
+                let keyboard = Rectangle {
+                    x: bounds.x + half,
+                    width: bounds.width - half,
+                    ..bounds
+                };
+                if self.capabilities.contains(StockCapabilities::DISPLAY_BRIGHTNESS) {
+                    let color = if levels.night_light { NIGHT_LIGHT_LABEL } else { LABEL };
+                    stock_art::draw_symbol(frame, display, Symbol::DisplayUp, color)?;
+                    if let Some(level) = levels.display_brightness {
+                        let track = self.draw_gauge(frame, display, u16::from(level) * 10, GAUGE_FILL)?;
+                        if levels.auto_brightness == Some(false) {
+                            self.draw_manual_dot(frame, track)?;
+                        }
                     }
                 }
-            }
-            Item::LightsKeyboard => {
-                let off = matches!(levels.keyboard_backlight, Some(0));
-                let color = if off { BACKLIGHT_OFF_LABEL } else { LABEL };
-                stock_art::draw_symbol(frame, bounds, Symbol::KeyboardUp, color)?;
-                if let Some(level) = levels.keyboard_backlight {
-                    self.draw_gauge(frame, bounds, u16::from(level) * 10, GAUGE_FILL)?;
+                if self.capabilities.contains(StockCapabilities::KEYBOARD_BACKLIGHT) {
+                    let off = matches!(levels.keyboard_backlight, Some(0));
+                    let color = if off { BACKLIGHT_OFF_LABEL } else { LABEL };
+                    stock_art::draw_symbol(frame, keyboard, Symbol::KeyboardUp, color)?;
+                    if let Some(level) = levels.keyboard_backlight {
+                        self.draw_gauge(frame, keyboard, u16::from(level) * 10, GAUGE_FILL)?;
+                    }
                 }
             }
             Item::MediaPrevious => stock_art::draw_symbol(frame, bounds, Symbol::Previous, LABEL)?,
@@ -1108,6 +1180,7 @@ impl StockBar {
                 stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
             }
             Item::MediaNext => stock_art::draw_symbol(frame, bounds, Symbol::Next, LABEL)?,
+            Item::SystemMeter if bounds.width < self.scaled_x(METER_CONTENT_WIDTH) => {}
             Item::SystemMeter if levels.call.is_some() => {
                 // during a call the meter shows the call and leads back to its page
                 let app = levels.call.map_or("Appel", CallApp::label);
@@ -1158,7 +1231,7 @@ impl StockBar {
                 let color = if levels.muted { MUTED_LABEL } else { volume_color };
                 stock_art::draw_symbol(frame, bounds, Symbol::Mute, color)?;
             }
-            Item::VolumePill => {
+            Item::VolumePill | Item::AudioKey => {
                 stock_art::draw_symbol(frame, icon_zone, Symbol::VolumeUp, volume_color)?;
                 if let Some(volume) = levels.volume {
                     self.draw_gauge(frame, bounds, u16::from(volume) * 10, volume_fill)?;
@@ -1171,13 +1244,24 @@ impl StockBar {
                 stock_art::draw_text(frame, value_zone, &percent_text(levels.volume), LABEL, Align::Right)?;
             }
             Item::Output => {
-                let (symbol, label) = match levels.output.unwrap_or_default() {
-                    AudioOutput::Speakers => (Symbol::Speakers, "Haut-parleurs"),
-                    AudioOutput::Headphones => (Symbol::Headphones, "Casque"),
-                    AudioOutput::Bluetooth => (Symbol::Bluetooth, "Bluetooth"),
-                    AudioOutput::Usb => (Symbol::Headphones, "USB"),
-                };
-                self.draw_icon_and_label(frame, bounds, symbol, label, LABEL)?;
+                let (symbol, label) = output_symbol(levels.output);
+                match levels.headset_battery {
+                    Some(battery) => {
+                        let text = format!("{label} · {battery} %");
+                        self.draw_icon_and_label(frame, bounds, symbol, &text, battery_color(battery))?;
+                    }
+                    None => self.draw_icon_and_label(frame, bounds, symbol, label, LABEL)?,
+                }
+            }
+            Item::AudioMore => {
+                let (symbol, _) = output_symbol(levels.output);
+                match levels.headset_battery {
+                    Some(battery) => {
+                        let text = format!("{battery} %");
+                        self.draw_icon_and_label(frame, bounds, symbol, &text, battery_color(battery))?;
+                    }
+                    None => stock_art::draw_symbol(frame, bounds, symbol, volume_color)?,
+                }
             }
             Item::Mic => {
                 let (symbol, color) = match levels.mic_muted {
@@ -1690,9 +1774,40 @@ impl StockBar {
         }
     }
 
+    /// Main page: fixed keys, then the system meter and the volume, which grows
+    /// to the left over the meter as it unfolds (compact key below half-way).
+    fn main_slots(self) -> Vec<Slot> {
+        let mut slots = MAIN_PAGE.to_vec();
+        let audio = self.item_available(Item::AudioKey);
+        let open = if audio { u32::from(self.audio_open) } else { 0 };
+        let compact_left = if audio { AUDIO_RIGHT - AUDIO_COMPACT_WIDTH } else { AUDIO_RIGHT + GROUP_GAP };
+        let audio_left = compact_left - (compact_left - METER_X) * open / u32::from(AUDIO_OPEN);
+        let meter_width = audio_left.saturating_sub(GROUP_GAP + METER_X);
+        if meter_width >= METER_MIN_WIDTH {
+            slots.push(slot(Item::SystemMeter, METER_X, meter_width, 4));
+        }
+        if !audio {
+            return slots;
+        }
+        if open * 2 < u32::from(AUDIO_OPEN) {
+            slots.push(slot(Item::AudioKey, audio_left, AUDIO_RIGHT - audio_left, 5));
+        } else {
+            let slider_x = audio_left + AUDIO_MUTE_WIDTH + AUDIO_GAP;
+            let more_x = AUDIO_RIGHT - AUDIO_MORE_WIDTH;
+            slots.push(slot(Item::Mute, audio_left, AUDIO_MUTE_WIDTH, 5));
+            slots.push(slot(Item::VolumeSlider, slider_x, more_x.saturating_sub(AUDIO_GAP + slider_x).max(1), 5));
+            slots.push(slot(Item::AudioMore, more_x, AUDIO_MORE_WIDTH, 5));
+        }
+        slots
+    }
+
     fn page_items(self) -> Vec<LaidOutItem> {
+        let main;
         let slots: &[Slot] = match self.page {
-            Page::Main | Page::Apps => &MAIN_PAGE,
+            Page::Main | Page::Apps => {
+                main = self.main_slots();
+                &main
+            }
             Page::Volume if self.capabilities.contains(StockCapabilities::NO_EFFECTS) => {
                 &VOLUME_PAGE_PLAIN
             }
@@ -1732,10 +1847,12 @@ impl StockBar {
 
     const fn item_available(self, item: Item) -> bool {
         match item {
-            Item::LightsDisplay | Item::DisplaySlider | Item::AutoBrightness | Item::NightLight => {
+            Item::Lights => self.capabilities.contains(StockCapabilities::DISPLAY_BRIGHTNESS)
+                || self.capabilities.contains(StockCapabilities::KEYBOARD_BACKLIGHT),
+            Item::DisplaySlider | Item::AutoBrightness | Item::NightLight => {
                 self.capabilities.contains(StockCapabilities::DISPLAY_BRIGHTNESS)
             }
-            Item::LightsKeyboard | Item::KeyboardSlider | Item::KeyboardToggle => self
+            Item::KeyboardSlider | Item::KeyboardToggle => self
                 .capabilities
                 .contains(StockCapabilities::KEYBOARD_BACKLIGHT),
             Item::MediaPrevious | Item::MediaPlayPause | Item::MediaNext => {
@@ -1743,6 +1860,8 @@ impl StockBar {
             }
             Item::Mute
             | Item::VolumePill
+            | Item::AudioKey
+            | Item::AudioMore
             | Item::VolumeSlider
             | Item::Output
             | Item::Mic
@@ -1819,6 +1938,27 @@ const fn is_slider(item: Item) -> bool {
         item,
         Item::VolumeSlider | Item::DisplaySlider | Item::KeyboardSlider
     )
+}
+
+/// Symbol and name of the default sink.
+const fn output_symbol(output: Option<AudioOutput>) -> (Symbol, &'static str) {
+    match output {
+        Some(AudioOutput::Headphones) => (Symbol::Headphones, "Casque"),
+        Some(AudioOutput::Bluetooth) => (Symbol::Bluetooth, "Bluetooth"),
+        Some(AudioOutput::Usb) => (Symbol::Headphones, "USB"),
+        Some(AudioOutput::Speakers) | None => (Symbol::Speakers, "Haut-parleurs"),
+    }
+}
+
+/// Headset battery: orange at 20 % and below, red at 10 % and below.
+const fn battery_color(percent: u8) -> Rgb {
+    if percent <= 10 {
+        LOAD_HIGH
+    } else if percent <= 20 {
+        LOUD_GAUGE_FILL
+    } else {
+        LABEL
+    }
 }
 
 /// CPU load from tenths of a percent: one decimal below 10 % (« 0,5 % »), whole above.
@@ -2020,15 +2160,13 @@ mod tests {
             .with_apps(3, false);
         let expected = [
             (Item::Apps, Some(StockAction::ToggleApps)),
-            (Item::LightsDisplay, Some(StockAction::OpenPage(Page::Lights))),
-            (Item::LightsKeyboard, Some(StockAction::OpenPage(Page::Lights))),
+            (Item::Lights, Some(StockAction::OpenPage(Page::Lights))),
             (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
             (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
             (Item::MediaNext, Some(StockAction::MediaNext)),
             (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::SystemMeter, Some(StockAction::OpenPage(Page::System))),
-            (Item::Mute, Some(StockAction::ToggleMute)),
-            (Item::VolumePill, Some(StockAction::OpenPage(Page::Volume))),
+            (Item::AudioKey, Some(StockAction::ExpandAudio)),
         ];
         let items = bar.page_items();
         assert_eq!(items.len(), expected.len());
@@ -2036,14 +2174,27 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
-        // a plain tap on the volume key opens the page, a drag sets the level
-        let pill = items[9].bounds;
+        // a drag on either half of the lights key sets that level
+        let lights = items[1].bounds;
+        assert_eq!(bar.drag_action_at(at(lights.x), false), Some(StockAction::SetDisplayBrightness(0)));
         assert_eq!(
-            bar.drag_action_at(at(pill.x + pill.width - 1), false),
-            Some(StockAction::SetVolume(100))
+            bar.drag_action_at(at(lights.x + lights.width - 1), false),
+            Some(StockAction::SetKeyboardBacklight(100))
         );
-        assert_eq!(bar.drag_action_at(at(pill.x), false), Some(StockAction::SetVolume(0)));
         assert_eq!(bar.drag_action_at(at(items[3].bounds.x + 5), false), None);
+        // unfolded: mute, slider (drag sets the level), output key opening the volume page
+        let open = bar.with_audio_open(AUDIO_OPEN);
+        let kinds: Vec<_> = open.page_items().iter().map(|item| item.item).collect();
+        assert_eq!(
+            kinds[kinds.len() - 3..],
+            [Item::Mute, Item::VolumeSlider, Item::AudioMore]
+        );
+        assert!(!kinds.contains(&Item::SystemMeter));
+        let more = open.page_items()[kinds.len() - 1].bounds;
+        assert_eq!(
+            open.action_at(at(more.x + more.width / 2), false),
+            Some(StockAction::OpenPage(Page::Volume))
+        );
         // the launcher key needs entries
         let no_apps = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         assert_eq!(no_apps.action_at(at(APPS_CLOSE_X + 10), false), None);
@@ -2221,19 +2372,32 @@ mod tests {
             "Bonjour, les fichiers sont dans le dossier partagé ⏎ Bonne journée".to_owned(),
             "https://github.com/t2linux/linux-t2-patches".to_owned(),
         ];
-        for (name, page) in [
-            ("main", Page::Main),
-            ("volume", Page::Volume),
-            ("lights", Page::Lights),
-            ("system", Page::System),
-            ("energie", Page::Power),
-            ("call", Page::Call),
-            ("historique", Page::Clipboard),
+        // headset on USB with its battery, no call: the volume area as seen day to day
+        let headset = StockLevels {
+            call: None,
+            output: Some(AudioOutput::Usb),
+            external_output: true,
+            headset_battery: Some(64),
+            ..levels
+        };
+        for (name, page, open, levels) in [
+            ("main", Page::Main, 0, levels),
+            ("main-lecture", Page::Main, 0, headset),
+            ("main-deploiement", Page::Main, 600, headset),
+            ("main-deploye", Page::Main, AUDIO_OPEN, headset),
+            ("volume", Page::Volume, 0, levels),
+            ("volume-casque", Page::Volume, 0, headset),
+            ("lights", Page::Lights, 0, levels),
+            ("system", Page::System, 0, levels),
+            ("energie", Page::Power, 0, levels),
+            ("call", Page::Call, 0, levels),
+            ("historique", Page::Clipboard, 0, levels),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             bar.with_page(page)
+                .with_audio_open(open)
                 .render_page(&mut frame, false, levels, None, &[], &system)
                 .unwrap();
             let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
