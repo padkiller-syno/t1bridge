@@ -274,22 +274,35 @@ impl NativeStatus {
         .unwrap_or(false)
     }
 
-    /// First MPRIS player on the bus (list re-read every few seconds), with its
+    /// MPRIS player on the bus, the playing one first (list re-read every few seconds), with its
     /// playback state and track position. Returns whether a player answered.
     fn player_state(&mut self, state: &mut DesktopState) -> bool {
         let stale = self
             .player_checked
             .is_none_or(|at| at.elapsed() >= PLAYER_LIST_TTL);
         if stale || self.player.is_none() && self.player_checked.is_none() {
-            self.player = DBusProxy::new(&self.bus)
+            let players: Vec<String> = DBusProxy::new(&self.bus)
                 .ok()
                 .and_then(|proxy| proxy.list_names().ok())
-                .and_then(|names| {
+                .map(|names| {
                     names
                         .into_iter()
                         .map(|name| name.to_string())
-                        .find(|name| name.starts_with("org.mpris.MediaPlayer2."))
-                });
+                        .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // the one playing (a paused Plexamp must not hide a video), else the one
+            // followed so far, else the first
+            let playing = players.iter().find(|name| {
+                self.property(name, PLAYER_PATH, PLAYER_INTERFACE, "PlaybackStatus")
+                    .and_then(|value| String::try_from(value).ok())
+                    .is_some_and(|status| status == "Playing")
+            });
+            self.player = playing
+                .or_else(|| players.iter().find(|name| self.player.as_ref() == Some(*name)))
+                .or_else(|| players.first())
+                .cloned();
             self.player_checked = Some(Instant::now());
         }
         PLEXAMP.store(

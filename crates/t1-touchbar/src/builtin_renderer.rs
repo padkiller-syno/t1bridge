@@ -1040,11 +1040,11 @@ impl RendererSession {
     }
 
     /// While a Plexamp page is shown (every second), or the main-bar meter shows
-    /// a Plexamp track (every three): polls the state, takes the answers, and
+    /// a playing track (every three): polls the state, takes the answers, and
     /// moves the shown position between two polls.
     fn advance_player(&mut self, now: Duration, provider: Option<&DesktopProvider>) {
         let page = self.stock.page();
-        let main = page == Page::Main && !self.stock.apps_open() && self.stock.plexamp();
+        let main = page == Page::Main && !self.stock.apps_open() && self.stock.reading();
         if !(is_player_page(page) || main) || self.display_off || self.input.fn_pressed() {
             return;
         }
@@ -1667,11 +1667,11 @@ impl RendererSession {
         let before = self.system.clone();
         sampler.sample(&mut self.system);
         self.system.now_playing = crate::native_status::now_playing();
-        // the meter opens the Plexamp page while it shows a Plexamp track
-        let plexamp = crate::native_status::plexamp()
-            && self.levels.playing == Some(true)
-            && self.system.now_playing.is_some();
-        let stock = self.stock.with_plexamp(plexamp);
+        // while a player plays, the meter shows its cover (or thumbnail) and track;
+        // it opens the Plexamp page when that player is Plexamp
+        let reading = self.levels.playing == Some(true) && self.system.now_playing.is_some();
+        let plexamp = reading && crate::native_status::plexamp();
+        let stock = self.stock.with_plexamp(plexamp).with_reading(reading);
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
             self.input.set_stock(stock);

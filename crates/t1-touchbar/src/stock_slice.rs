@@ -733,6 +733,9 @@ pub struct StockBar {
     call_active: bool,
     /// Plexamp is the player: the main-page meter (showing the track) opens its page.
     plexamp: bool,
+    /// A player plays and `t1-plexamp state` describes it: the main-page meter shows
+    /// its cover (or thumbnail), title and artist (Plexamp or any other MPRIS player).
+    reading: bool,
     /// Unfolding of the main-page volume, or of the system-page power profiles
     /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
@@ -758,6 +761,7 @@ impl StockBar {
                 page: Page::Main,
                 call_active: false,
                 plexamp: false,
+                reading: false,
                 audio_open: 0,
             })
         }
@@ -808,6 +812,12 @@ impl StockBar {
         Self { plexamp, ..self }
     }
 
+    /// Same bar knowing whether the main-page meter shows the illustrated reading.
+    #[must_use]
+    pub const fn with_reading(self, reading: bool) -> Self {
+        Self { reading, ..self }
+    }
+
     /// Same bar with the main-page volume unfolded to `permille` thousandths.
     #[must_use]
     pub const fn with_audio_open(self, permille: u16) -> Self {
@@ -818,6 +828,11 @@ impl StockBar {
     #[must_use]
     pub const fn plexamp(self) -> bool {
         self.plexamp
+    }
+
+    #[must_use]
+    pub const fn reading(self) -> bool {
+        self.reading
     }
 
     #[must_use]
@@ -1293,9 +1308,10 @@ impl StockBar {
                 let color = if levels.mic_muted == Some(true) { MUTED_LABEL } else { PROGRESS_FILL };
                 self.draw_icon_and_label(frame, bounds, Symbol::Call, &text, color)?;
             }
-            Item::SystemMeter if self.plexamp && system.player.present => {
-                // Plexamp: cover, title over artist and the progress in the cover colour;
-                // a touch opens its page
+            Item::SystemMeter if self.reading && system.player.present => {
+                // cover (or video thumbnail), title over artist and the progress in the
+                // cover colour when the player gives one; a touch opens the Plexamp page,
+                // or the system page for another player
                 self.draw_now_playing(frame, bounds, system)?;
             }
             Item::SystemMeter
@@ -1696,16 +1712,9 @@ impl StockBar {
         let pad = self.scaled_x(4);
         let side = bounds.height;
         let text_x = if let Some(cover) = cover {
-            stock_art::draw_app_icon(
-                frame,
-                Rectangle {
-                    x: bounds.x + pad,
-                    width: side,
-                    ..bounds
-                },
-                cover,
-            )?;
-            bounds.x + pad + side + self.scaled_x(8)
+            let width = side.max(cover.width);
+            stock_art::draw_app_icon(frame, Rectangle { x: bounds.x + pad, width, ..bounds }, cover)?;
+            bounds.x + pad + width + self.scaled_x(8)
         } else {
             bounds.x + self.scaled_x(16)
         };
@@ -1731,8 +1740,9 @@ impl StockBar {
         Ok(())
     }
 
-    /// Main-bar Plexamp reading: cover, title and artist a little higher than
-    /// centred, the progress as a thin gauge under the text.
+    /// Main-bar reading: cover, title and artist a little higher than centred, the
+    /// progress as a thin gauge under the text; centred without a gauge when the
+    /// player gives no length (a video in a browser).
     fn draw_now_playing(
         self,
         frame: &mut Xrgb8888Frame<'_>,
@@ -1744,9 +1754,10 @@ impl StockBar {
         let side = bounds.height;
         let mut text_x = bounds.x + self.scaled_x(16);
         if let Some(cover) = player.cover.as_deref() {
-            let zone = Rectangle { x: bounds.x + pad, width: side, ..bounds };
+            let width = side.max(cover.width);
+            let zone = Rectangle { x: bounds.x + pad, width, ..bounds };
             stock_art::draw_app_icon(frame, zone, cover)?;
-            text_x = bounds.x + pad + side + self.scaled_x(8);
+            text_x = bounds.x + pad + width + self.scaled_x(8);
         }
         let right = bounds.x + bounds.width - self.scaled_x(16);
         let text = Rectangle { x: text_x, width: right.saturating_sub(text_x).max(1), ..bounds };
@@ -1755,7 +1766,12 @@ impl StockBar {
             stock_art::draw_text(frame, text, &player.title, LABEL, Align::Left)?;
             return Ok(());
         }
-        let top = bounds.y + self.scaled_y(1);
+        let gauge_shown = player.duration_ms > 0;
+        let top = if gauge_shown {
+            bounds.y + self.scaled_y(1)
+        } else {
+            bounds.y + (bounds.height + self.scaled_y(3)).saturating_sub(2 * line) / 2
+        };
         stock_art::draw_text(frame, Rectangle { y: top, height: line, ..text }, &player.title, LABEL, Align::Left)?;
         stock_art::draw_text(
             frame,
@@ -1764,6 +1780,9 @@ impl StockBar {
             DIM_LABEL,
             Align::Left,
         )?;
+        if !gauge_shown {
+            return Ok(());
+        }
         let gauge = Rectangle {
             x: text.x - self.scaled_x(GAUGE_MARGIN),
             width: text.width + 2 * self.scaled_x(GAUGE_MARGIN),
@@ -2747,6 +2766,11 @@ mod tests {
             bar.with_plexamp(true).action_at(at(meter.x + 20), false),
             Some(StockAction::OpenPage(Page::Player))
         );
+        // another player's reading (a video) keeps the system page
+        assert_eq!(
+            bar.with_reading(true).action_at(at(meter.x + 20), false),
+            Some(StockAction::OpenPage(Page::System))
+        );
         for page in [Page::Player, Page::PlayerMenu, Page::PlayerQueue] {
             let bar = bar.with_page(page);
             let items = bar.page_items();
@@ -2918,6 +2942,7 @@ mod tests {
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             bar.with_page(page)
                 .with_plexamp(name.starts_with("plexamp"))
+                .with_reading(name.starts_with("plexamp"))
                 .with_audio_open(open)
                 .render_page(&mut frame, false, levels, None, &[], &system)
                 .unwrap();
@@ -2927,6 +2952,27 @@ mod tests {
             }
             std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
         }
+        // another player (a video in a browser): thumbnail, title and channel, no length
+        let mut video = system.clone();
+        video.player = crate::player::parse(
+            &std::env::var("T1_PREVIEW_VIDEO")
+                .ok()
+                .and_then(|path| std::fs::read(path).ok())
+                .unwrap_or_else(|| b"state playing\ntitle Comment marche un moteur Stirling ?\nartist fantadmin\n".to_vec()),
+            &mut crate::player::CoverCache::default(),
+        );
+        video.player_position_ms = 0;
+        let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+        let mut frame = Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+        bar.with_page(Page::Main)
+            .with_reading(true)
+            .render_page(&mut frame, false, headset, None, &[], &video)
+            .unwrap();
+        let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
+        for chunk in pixels.chunks_exact(4) {
+            ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+        }
+        std::fs::write(format!("{dir}/touchbar-video-accueil.ppm"), ppm).unwrap();
         // main page while music plays, no call
         let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
         let mut frame = Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
