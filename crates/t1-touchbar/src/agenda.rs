@@ -79,13 +79,15 @@ pub struct AgendaInfo {
     pub forecast: Vec<Forecast>,
     /// Wall clock in whole minutes (Unix), for the relative label.
     pub minute: u64,
+    /// Weather animation under way: milliseconds since it started (set by the renderer).
+    pub animation_ms: Option<u32>,
 }
 
 impl AgendaInfo {
     /// Nothing to show: the main page keeps the system meter.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.event.is_none() && self.weather.is_none()
+        self.event.is_none() && self.weather.is_none() && self.forecast.is_empty()
     }
 
     /// Event line, relative to `minute`; `None` once the event has ended.
@@ -158,6 +160,7 @@ pub fn parse(text: &str) -> AgendaInfo {
         weather,
         forecast,
         minute: 0,
+        animation_ms: None,
     }
 }
 
