@@ -153,7 +153,11 @@ impl SystemSampler {
     }
 
     /// Takes one reading into `info`; the first call only primes the CPU counters.
-    pub fn sample(&mut self, info: &mut SystemInfo) {
+    ///
+    /// `battery`: also read the battery. On the T1 every refresh of the ACPI battery
+    /// costs ~160 embedded-controller interrupts (the kernel caches it one second):
+    /// read only while the system page shows it, the last value is kept otherwise.
+    pub fn sample(&mut self, info: &mut SystemInfo, battery: bool) {
         if let Some(times) = fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|text| parse_proc_stat(&text))
@@ -203,10 +207,12 @@ impl SystemSampler {
             let mib = |path: &Path| read_number(path).and_then(|bytes| u32::try_from(bytes / 1_048_576).ok());
             Some((mib(used)?, mib(total)?)).filter(|(_, total)| *total > 0)
         });
-        info.battery = self
-            .battery
-            .as_deref()
-            .and_then(|dir| read_battery(dir, self.mains_online.as_deref()));
+        if battery {
+            info.battery = self
+                .battery
+                .as_deref()
+                .and_then(|dir| read_battery(dir, self.mains_online.as_deref()));
+        }
         self.sample_network(info);
     }
 
