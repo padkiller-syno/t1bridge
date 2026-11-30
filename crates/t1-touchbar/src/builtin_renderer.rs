@@ -55,6 +55,8 @@ const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
 /// Same tap again within this delay = a bounce of the digitizer, not a new press.
 const TAP_BOUNCE: Duration = Duration::from_millis(400);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
+/// Long press on the main-bar Plexamp reading: the system page (its tap opens Plexamp).
+const LONG_PRESS: Duration = Duration::from_millis(500);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
 /// Volume, lights and power pages go back to the main page after this idle time.
@@ -1262,6 +1264,9 @@ impl RendererSession {
         self.advance_clipboard(provider);
         self.advance_player(now, provider);
         self.advance_system(now);
+        if !self.display_off && self.input.take_long_press(now) {
+            self.set_page(Page::System);
+        }
         if !self.display_off
             && !self.input.wait_for_touch_release
             && let Some(action) = self.input.take_repeat(now)
@@ -2122,6 +2127,8 @@ struct InputInterpreter {
     suppress_tap: Option<StockAction>,
     /// Waveform position under a dragging finger, sent as one seek on release.
     scrub: Option<u16>,
+    /// When the finger held on the Plexamp reading becomes a long press.
+    long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
     last_tap: Option<(StockAction, Duration)>,
 }
@@ -2149,6 +2156,7 @@ impl InputInterpreter {
             repeat: None,
             suppress_tap: None,
             scrub: None,
+            long_press_at: None,
             last_tap: None,
         })
     }
@@ -2166,7 +2174,8 @@ impl InputInterpreter {
     }
 
     fn set_stock(&mut self, stock: StockBar) {
-        debug_assert!(self.is_idle());
+        // idle, or a touch already cancelled (long press): its contacts are ignored until lifted
+        debug_assert!(self.gestures.is_idle());
         self.stock = stock;
     }
 
@@ -2220,6 +2229,11 @@ impl InputInterpreter {
                     next_at: now.saturating_add(HOLD_REPEAT_DELAY),
                     fired: false,
                 });
+        }
+        if self.pressed != pressed {
+            self.long_press_at = pressed
+                .filter(|action| *action == StockAction::OpenPage(Page::Player))
+                .map(|_| now.saturating_add(LONG_PRESS));
         }
         self.pressed = pressed;
         let gestures = self
@@ -2328,6 +2342,19 @@ impl InputInterpreter {
         Some(repeat.action)
     }
 
+    /// The finger held on the Plexamp reading long enough: the touch is
+    /// cancelled (no tap on release) and the caller opens the system page.
+    fn take_long_press(&mut self, now: Duration) -> bool {
+        if self.long_press_at.is_none_or(|at| now < at)
+            || self.pressed != Some(StockAction::OpenPage(Page::Player))
+        {
+            return false;
+        }
+        self.long_press_at = None;
+        self.cancel_touches();
+        true
+    }
+
     fn cancel_repeat(&mut self) {
         self.repeat = None;
         self.suppress_tap = None;
@@ -2338,6 +2365,7 @@ impl InputInterpreter {
         self.gestures.cancel_all();
         self.pressed = None;
         self.scrub = None;
+        self.long_press_at = None;
         self.cancel_repeat();
     }
 }
@@ -3166,6 +3194,30 @@ mod tests {
                 .actions,
             [StockAction::Function(FunctionKey::F1)]
         );
+    }
+
+    #[test]
+    fn a_long_press_on_the_plexamp_reading_is_cancelled_without_a_tap() {
+        let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
+        let stock = StockBar::new(2_170, 60, StockCapabilities::default())
+            .unwrap()
+            .with_plexamp(true);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        // the meter starts at 1218 on the main bar
+        let held = |time| input(time, false, vec![contact(1, 1_400, 30)]);
+        interpreter.ingest(&held(1), None).expect("press");
+        assert_eq!(interpreter.pressed, Some(StockAction::OpenPage(Page::Player)));
+        assert!(!interpreter.take_long_press(Duration::from_millis(200)));
+        assert!(interpreter.take_long_press(Duration::from_millis(600)));
+        interpreter.set_stock(stock.with_page(Page::System));
+        interpreter.ingest(&held(700_000_000), None).expect("still held");
+        let release = interpreter.ingest(&input(800_000_000, false, Vec::new()), None).expect("release");
+        assert!(release.actions.is_empty());
+        // a short touch still opens Plexamp
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        interpreter.ingest(&held(1), None).expect("press");
+        let release = interpreter.ingest(&input(100_000_000, false, Vec::new()), None).expect("release");
+        assert_eq!(release.actions, [StockAction::OpenPage(Page::Player)]);
     }
 
     #[test]
