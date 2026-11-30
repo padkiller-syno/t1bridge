@@ -996,21 +996,17 @@ impl StockBar {
                 if !self.capabilities.contains(capability) {
                     return None;
                 }
-                // ends clamped (a margin on each side) so 0 and 100 are easy to reach
-                let margin = self.scaled_x(16).min(half / 4);
-                let start = start + margin;
-                let span = half.saturating_sub(2 * margin).max(1);
-                let value = u8::try_from(
-                    (u64::from(x.saturating_sub(start).min(span)) * 100 + u64::from(span) / 2)
-                        / u64::from(span),
-                )
-                .unwrap_or(100);
+                let value = self.drag_value(start, half, x);
                 Some(if capability == StockCapabilities::DISPLAY_BRIGHTNESS {
                     StockAction::SetDisplayBrightness(value)
                 } else {
                     StockAction::SetKeyboardBacklight(value)
                 })
             }
+            // compact volume key: a drag sets the volume along the key (a tap still unfolds it)
+            Item::AudioKey => self
+                .item_available(Item::AudioKey)
+                .then(|| StockAction::SetVolume(self.drag_value(item.bounds.x, item.bounds.width, x))),
             Item::VolumePill => self.item_available(Item::VolumePill).then(|| {
                 StockAction::SetVolume(self.slider_value(item.bounds, x))
             }),
@@ -1116,6 +1112,16 @@ impl StockBar {
     }
 
     /// Percentage at `x`, clamped to the track ends so the extremes are easy to hit.
+    /// 0..=100 along a key dragged from `start` over `width`, ends clamped (a
+    /// margin on each side) so 0 and 100 are easy to reach.
+    fn drag_value(self, start: u32, width: u32, x: u32) -> u8 {
+        let margin = self.scaled_x(16).min(width / 4);
+        let start = start + margin;
+        let span = width.saturating_sub(2 * margin).max(1);
+        u8::try_from((u64::from(x.saturating_sub(start).min(span)) * 100 + u64::from(span) / 2) / u64::from(span))
+            .unwrap_or(100)
+    }
+
     fn slider_value(self, bounds: Rectangle, x: u32) -> u8 {
         let track = self.slider_track(bounds);
         let offset = x.saturating_sub(track.x).min(track.width);
@@ -2591,6 +2597,17 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
+        // a drag along the compact volume key sets the volume, ends included
+        let audio = items.iter().find(|item| item.item == Item::AudioKey).unwrap().bounds;
+        assert_eq!(bar.drag_action_at(at(audio.x), false), Some(StockAction::SetVolume(0)));
+        assert_eq!(
+            bar.drag_action_at(at(audio.x + audio.width - 1), false),
+            Some(StockAction::SetVolume(100))
+        );
+        assert_eq!(
+            bar.drag_action_at(at(audio.x + audio.width / 2), false),
+            Some(StockAction::SetVolume(50))
+        );
         // a drag on either half of the lights key sets that level
         let lights = items[1].bounds;
         assert_eq!(bar.drag_action_at(at(lights.x), false), Some(StockAction::SetDisplayBrightness(0)));
