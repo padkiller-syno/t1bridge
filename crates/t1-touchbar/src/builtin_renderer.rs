@@ -486,6 +486,8 @@ struct RendererSession {
     panel: IdleLevel,
     /// Start of the weather animation under way.
     weather_animation: Option<Duration>,
+    /// Last look at the touch debug flag file.
+    touch_debug_checked_at: Option<Duration>,
     in_flight: Option<InFlightFrame>,
     next_frame_id: u64,
     request_ids: RequestIds,
@@ -570,6 +572,7 @@ impl RendererSession {
             touched_at: None,
             panel: IdleLevel::Active,
             weather_animation: None,
+            touch_debug_checked_at: None,
             in_flight: None,
             next_frame_id: FIRST_FRAME_ID,
             request_ids,
@@ -1299,6 +1302,7 @@ impl RendererSession {
     ) -> Result<(), BuiltinRendererError> {
         self.now = now;
         self.advance_idle(now);
+        self.advance_touch_debug(now);
         self.advance_overlay_fade(now);
         self.advance_enrollment_progress(now);
         self.advance_track(now);
@@ -1601,6 +1605,36 @@ impl RendererSession {
             self.stock = stock;
             self.input.set_stock(stock);
             self.dirty = true;
+        }
+    }
+
+    /// Turns the touch journal on or off with its flag file; on turning on,
+    /// writes the whole input state (what a dead key needs to be understood).
+    fn advance_touch_debug(&mut self, now: Duration) {
+        if self.touch_debug_checked_at.is_some_and(|at| now.saturating_sub(at) < TOUCH_DEBUG_CHECK) {
+            return;
+        }
+        self.touch_debug_checked_at = Some(now);
+        let debug = touch_debug_flag();
+        if debug == self.input.debug {
+            return;
+        }
+        self.input.debug = debug;
+        if debug {
+            eprintln!("t1-touch: debug activé ; {}", self.input.debug_state(now));
+            eprintln!(
+                "t1-touch: rendu : page={:?}, applis ouvertes={}, icônes d'applis={}, écran éteint={}, \
+                 Touch ID={:?}, relevé={}, Plexamp={}",
+                self.stock.page(),
+                self.stock.apps_open(),
+                self.apps.len(),
+                self.display_off,
+                self.overlay_state,
+                self.stock.reading(),
+                self.stock.plexamp(),
+            );
+        } else {
+            eprintln!("t1-touch: debug désactivé");
         }
     }
 
@@ -2272,6 +2306,8 @@ struct InputInterpreter {
     long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
     last_tap: Option<(StockAction, Duration)>,
+    /// Every gesture and its outcome go to the journal (flag file [`TOUCH_DEBUG_FLAG`]).
+    debug: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2299,6 +2335,7 @@ impl InputInterpreter {
             scrub: None,
             long_press_at: None,
             last_tap: None,
+            debug: false,
         })
     }
 
@@ -2384,6 +2421,11 @@ impl InputInterpreter {
         let mut actions = Vec::new();
         let mut cancel_touch_id = false;
         for gesture in gestures {
+            let logged = self.debug
+                && !matches!(gesture, crate::gesture::Gesture::Move { .. } | crate::gesture::Gesture::Drag { .. });
+            if logged {
+                eprintln!("t1-touch: geste {} appuyé={pressed:?} t={}ms", gesture_text(gesture), now.as_millis());
+            }
             if matches!(
                 gesture,
                 crate::gesture::Gesture::DragStart(_) | crate::gesture::Gesture::Drag { .. }
@@ -2409,6 +2451,9 @@ impl InputInterpreter {
             }
             if cancels {
                 cancel_touch_id = true;
+                if logged {
+                    eprintln!("t1-touch:   -> annule Touch ID ({overlay_state:?})");
+                }
                 continue;
             }
             if let crate::gesture::Gesture::Tap(contact) = gesture
@@ -2416,6 +2461,7 @@ impl InputInterpreter {
                     .touch_id
                     .covers_contact(contact, overlay_state, self.fn_pressed)
             {
+                eprintln!("t1-touch: rejet : tape sous l'invite Touch ID ({overlay_state:?}) x={:.0}", contact.x());
                 continue;
             }
             let dragged = match gesture {
@@ -2436,10 +2482,19 @@ impl InputInterpreter {
                 continue;
             }
             let Some(action) = self.stock.action_for_gesture(gesture, self.fn_pressed) else {
+                if logged && matches!(gesture, crate::gesture::Gesture::Tap(_)) {
+                    eprintln!(
+                        "t1-touch:   -> aucune action (page {:?}, applis {}, fn {})",
+                        self.stock.page(),
+                        self.stock.apps_open(),
+                        self.fn_pressed
+                    );
+                }
                 continue;
             };
             if self.suppress_tap == Some(action) {
                 self.suppress_tap = None;
+                eprintln!("t1-touch: rejet : {action:?} supprimée (fin d'une répétition)");
                 continue;
             }
             // The T2 digitizer sometimes splits one finger into several short contacts: each one
@@ -2458,9 +2513,19 @@ impl InputInterpreter {
                 && self.last_tap.is_some_and(|(last, at)| {
                     last == action && now.saturating_sub(at) < TAP_BOUNCE
                 });
+            if bounce {
+                eprintln!(
+                    "t1-touch: rejet : {action:?} anti-rebond (précédente à t={}ms, maintenant t={}ms)",
+                    self.last_tap.map_or(0, |(_, at)| at.as_millis()),
+                    now.as_millis()
+                );
+            }
             self.last_tap = Some((action, now));
             if bounce {
                 continue;
+            }
+            if logged {
+                eprintln!("t1-touch:   -> {action:?}");
             }
             if !actions.contains(&action) {
                 actions.push(action);
@@ -2471,6 +2536,25 @@ impl InputInterpreter {
             actions,
             cancel_touch_id,
         })
+    }
+
+    /// Interpreter state, written to the journal when the debug flag appears.
+    fn debug_state(&self, now: Duration) -> String {
+        format!(
+            "maintenant t={}ms, appuyé={:?}, répétition={:?}, suppression={:?}, appui long={:?}, \
+             dernière tape={:?}, attente du lever={}, contacts actifs={}, fn={}, page={:?}, applis ouvertes={}",
+            now.as_millis(),
+            self.pressed,
+            self.repeat,
+            self.suppress_tap,
+            self.long_press_at,
+            self.last_tap.map(|(action, at)| (action, at.as_millis())),
+            self.wait_for_touch_release,
+            self.gestures.contact_count(),
+            self.fn_pressed,
+            self.stock.page(),
+            self.stock.apps_open(),
+        )
     }
 
     fn take_repeat(&mut self, now: Duration) -> Option<StockAction> {
@@ -2524,6 +2608,30 @@ const fn repeatable(action: StockAction) -> bool {
             | StockAction::StepKeyboardBacklight(_)
             | StockAction::StepVolume(_)
     )
+}
+
+/// Touch debug switch: while this file exists in `$XDG_RUNTIME_DIR`, every
+/// gesture and its outcome are journaled (checked once a second, no restart).
+const TOUCH_DEBUG_FLAG: &str = "t1-touch-debug";
+const TOUCH_DEBUG_CHECK: Duration = Duration::from_secs(1);
+
+fn touch_debug_flag() -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| std::path::Path::new(&dir).join(TOUCH_DEBUG_FLAG).exists())
+}
+
+fn gesture_text(gesture: crate::gesture::Gesture) -> String {
+    use crate::gesture::Gesture;
+    let (name, contact) = match gesture {
+        Gesture::Press(contact) => ("appui", contact),
+        Gesture::Move { to, .. } => ("déplacement", to),
+        Gesture::DragStart(contact) => ("début de glissé", contact),
+        Gesture::Drag { to, .. } => ("glissé", to),
+        Gesture::Hold(contact) => ("maintien", contact),
+        Gesture::Release(contact) => ("lever", contact),
+        Gesture::Tap(contact) => ("tape", contact),
+    };
+    format!("{name} x={:.0} y={:.0}", contact.x(), contact.y())
 }
 
 fn display_contact(contact: &InputContact) -> Result<DisplayContact, BuiltinRendererError> {
