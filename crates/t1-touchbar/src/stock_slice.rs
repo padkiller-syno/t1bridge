@@ -8,6 +8,169 @@ use crate::stock_art::{self, Align, AppIcon, Symbol};
 use crate::player::{PlayerOp, Repeat};
 use crate::system_info::{SystemInfo, HISTORY};
 
+const fn rgb(red: u8, green: u8, blue: u8) -> Rgb {
+    Rgb { red, green, blue }
+}
+const SUN: Rgb = rgb(255, 200, 40);
+const SUN_HOT: Rgb = rgb(255, 128, 24);
+const MOON: Rgb = rgb(250, 226, 150);
+const STAR: Rgb = rgb(255, 244, 200);
+const SUN_CLOUD: Rgb = rgb(255, 222, 150);
+const NIGHT_CLOUD: Rgb = rgb(196, 204, 232);
+const CLOUD: Rgb = rgb(196, 204, 216);
+const FOG: Rgb = rgb(172, 178, 190);
+const RAIN_CLOUD: Rgb = rgb(132, 190, 255);
+const RAIN: Rgb = rgb(90, 170, 255);
+const SNOW_CLOUD: Rgb = rgb(196, 230, 255);
+const SNOW: Rgb = rgb(240, 250, 255);
+const STORM_CLOUD: Rgb = rgb(186, 156, 255);
+const LIGHTNING: Rgb = rgb(255, 232, 80);
+
+/// Triangle wave in 0..=100 over `period` milliseconds (smooth enough at 25 frames/s).
+fn wave(ms: u32, period: u32) -> u32 {
+    let at = ms % period.max(1) * 200 / period.max(1);
+    if at <= 100 { at } else { 200 - at }
+}
+
+/// `a` towards `b` by `t` percent.
+fn mix(a: Rgb, b: Rgb, t: u32) -> Rgb {
+    let channel = |x: u8, y: u8| {
+        let (x, y, t) = (u32::from(x), u32::from(y), t.min(100));
+        u8::try_from((x * (100 - t) + y * t) / 100).unwrap_or(u8::MAX)
+    };
+    rgb(channel(a.red, b.red), channel(a.green, b.green), channel(a.blue, b.blue))
+}
+
+/// Colour of a weather icon at rest.
+const fn weather_color(icon: crate::agenda::WeatherIcon) -> Rgb {
+    use crate::agenda::WeatherIcon;
+    match icon {
+        WeatherIcon::Clear => SUN,
+        WeatherIcon::ClearNight => MOON,
+        WeatherIcon::FewClouds => SUN_CLOUD,
+        WeatherIcon::FewCloudsNight => NIGHT_CLOUD,
+        WeatherIcon::Overcast => CLOUD,
+        WeatherIcon::Fog => FOG,
+        WeatherIcon::Showers => RAIN_CLOUD,
+        WeatherIcon::Snow => SNOW_CLOUD,
+        WeatherIcon::Storm => STORM_CLOUD,
+    }
+}
+
+/// Translucent dot or bar; drawing errors (outside the frame) are ignored.
+fn speck(frame: &mut Xrgb8888Frame<'_>, x: u32, y: u32, (width, height): (u32, u32), color: Rgb, alpha: u32) {
+    let _ = frame.blend_rectangle(
+        Rectangle { x, y, width, height },
+        color,
+        u8::try_from(alpha.min(255)).unwrap_or(u8::MAX),
+    );
+}
+
+/// `count` particles falling from under the cloud to the bottom of `cell`, one loop
+/// every `period` ms; `sway` px of side drift (snow). Fading in and out.
+fn draw_falling(
+    frame: &mut Xrgb8888Frame<'_>,
+    cell: Rectangle,
+    ms: u32,
+    (count, period, size, sway): (u32, u32, (u32, u32), u32),
+    color: Rgb,
+) {
+    let top = cell.y + cell.height * 11 / 20;
+    let span = (cell.y + cell.height).saturating_sub(top + size.1 + 2).max(1);
+    let spread = 20_u32.min(cell.width);
+    let first = cell.x + (cell.width - spread) / 2;
+    for index in 0..count {
+        let phase = (ms + index * period / count) % period;
+        let fall = phase * span / period;
+        let drift = if sway == 0 { 0 } else { wave(ms + index * 300, 1_200) * sway / 100 };
+        let x = (first + index * spread / count.max(1) + drift).min(cell.x + cell.width.saturating_sub(size.0));
+        let alpha = 255 - wave(phase, period * 2).saturating_sub(50) * 2;
+        speck(frame, x, top + fall, size, color, alpha);
+    }
+}
+
+/// Weather icon in `cell`, in the colour of its condition. While `animation` runs
+/// (ms): the sun glows towards orange, stars twinkle round the moon, clouds drift,
+/// fog banks slide, rain and snow fall, a storm flashes yellow over its plate.
+fn draw_weather_icon(
+    frame: &mut Xrgb8888Frame<'_>,
+    cell: Rectangle,
+    icon: crate::agenda::WeatherIcon,
+    animation: Option<u32>,
+) -> Result<(), FramebufferError> {
+    use crate::agenda::WeatherIcon;
+    let symbol = weather_symbol(icon);
+    let color = weather_color(icon);
+    let Some(ms) = animation else {
+        return stock_art::draw_symbol(frame, cell, symbol, color);
+    };
+    let shifted = |pixels: u32, period: u32| {
+        let offset = wave(ms, period) * pixels * 2 / 100;
+        Rectangle {
+            x: (cell.x + offset).saturating_sub(pixels),
+            ..cell
+        }
+    };
+    let middle_x = cell.x + cell.width / 2;
+    let middle_y = cell.y + cell.height / 2;
+    match icon {
+        WeatherIcon::Clear => {
+            stock_art::draw_symbol(frame, cell, symbol, mix(SUN, SUN_HOT, wave(ms, 1_400)))
+        }
+        WeatherIcon::ClearNight => {
+            stock_art::draw_symbol(frame, cell, symbol, color)?;
+            // four stars round the moon, twinkling out of step
+            for (index, (dx, dy)) in [(-19_i32, -12_i32), (16, -15), (19, 6), (-17, 11)].into_iter().enumerate() {
+                let index = u32::try_from(index).unwrap_or(0);
+                let alpha = wave(ms + index * 450, 1_300) * 255 / 100;
+                let x = middle_x.saturating_add_signed(dx);
+                let y = middle_y.saturating_add_signed(dy);
+                speck(frame, x, y, (2, 2), STAR, alpha);
+            }
+            Ok(())
+        }
+        WeatherIcon::FewClouds => {
+            stock_art::draw_symbol(frame, shifted(3, 3_000), symbol, mix(SUN_CLOUD, SUN, wave(ms, 1_600)))
+        }
+        WeatherIcon::FewCloudsNight | WeatherIcon::Overcast => {
+            stock_art::draw_symbol(frame, shifted(3, 3_000), symbol, color)
+        }
+        WeatherIcon::Fog => {
+            stock_art::draw_symbol(frame, shifted(4, 2_400), symbol, color)?;
+            // three banks sliding across the cell, each its own way
+            for (index, row) in [cell.height * 3 / 10, cell.height / 2, cell.height * 7 / 10].into_iter().enumerate() {
+                let index = u32::try_from(index).unwrap_or(0);
+                let length = cell.width / 3;
+                let travel = cell.width - length;
+                let offset = wave(ms + index * 700, 2_600 + index * 500) * travel / 100;
+                speck(frame, cell.x + offset, cell.y + row, (length, 2), rgb(206, 212, 222), 90);
+            }
+            Ok(())
+        }
+        WeatherIcon::Showers => {
+            stock_art::draw_symbol(frame, cell, symbol, color)?;
+            draw_falling(frame, cell, ms, (4, 520, (2, 6), 0), RAIN);
+            Ok(())
+        }
+        WeatherIcon::Snow => {
+            stock_art::draw_symbol(frame, cell, symbol, color)?;
+            draw_falling(frame, cell, ms, (4, 1_700, (3, 3), 4), SNOW);
+            Ok(())
+        }
+        WeatherIcon::Storm => {
+            // two quick flashes every 1.9 s: the plate lights up, the cloud turns yellow
+            let beat = ms % 1_900;
+            let flash = beat < 90 || (180..250).contains(&beat);
+            if flash {
+                speck(frame, cell.x, cell.y, (cell.width, cell.height), LIGHTNING, 70);
+            }
+            stock_art::draw_symbol(frame, cell, symbol, if flash { LIGHTNING } else { color })?;
+            draw_falling(frame, cell, ms, (4, 450, (2, 6), 0), RAIN);
+            Ok(())
+        }
+    }
+}
+
 /// Icon of a weather condition written by `t1-agenda`.
 fn weather_symbol(icon: crate::agenda::WeatherIcon) -> Symbol {
     use crate::agenda::WeatherIcon;
@@ -402,6 +565,10 @@ pub enum StockAction {
     MediaNext,
     /// Opens or closes the launcher page.
     ToggleApps,
+    /// Plays the weather animation again (touch on the forecast).
+    AnimateWeather,
+    /// Opens the calendar application (short touch on the main-page agenda).
+    OpenCalendar,
     /// Launches the configured application at this index.
     LaunchApp(u8),
     OpenPage(Page),
@@ -759,6 +926,8 @@ pub struct StockBar {
     reading: bool,
     /// No player is open and `t1-agenda` gives a forecast: it takes the media keys' place.
     forecast: bool,
+    /// The main-page meter shows the agenda (`t1-agenda` wrote something).
+    agenda: bool,
     /// Unfolding of the main-page volume, or of the system-page power profiles
     /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
@@ -786,6 +955,7 @@ impl StockBar {
                 plexamp: false,
                 reading: false,
                 forecast: false,
+                agenda: false,
                 audio_open: 0,
             })
         }
@@ -840,6 +1010,17 @@ impl StockBar {
     #[must_use]
     pub const fn with_reading(self, reading: bool) -> Self {
         Self { reading, ..self }
+    }
+
+    /// Same bar knowing whether the main-page meter shows the agenda.
+    #[must_use]
+    pub const fn with_agenda(self, agenda: bool) -> Self {
+        Self { agenda, ..self }
+    }
+
+    #[must_use]
+    pub const fn agenda(self) -> bool {
+        self.agenda
     }
 
     /// Same bar knowing whether a forecast is available for the media keys' place.
@@ -1063,10 +1244,12 @@ impl StockBar {
             Item::MediaPrevious => StockAction::MediaPrevious,
             Item::MediaPlayPause => StockAction::MediaPlayPause,
             Item::MediaNext => StockAction::MediaNext,
-            // the forecast is only shown
-            Item::Forecast => return None,
+            // a touch on the forecast plays its animation again
+            Item::Forecast => StockAction::AnimateWeather,
             Item::SystemMeter if self.call_active => StockAction::OpenPage(Page::Call),
             Item::SystemMeter if self.plexamp => StockAction::OpenPage(Page::Player),
+            // the agenda opens the calendar; a long press still opens the system page
+            Item::SystemMeter if self.agenda && !self.reading => StockAction::OpenCalendar,
             Item::SystemMeter => StockAction::OpenPage(Page::System),
             Item::ClipboardKey => StockAction::OpenPage(Page::Clipboard),
             Item::ClipEntry(index) => StockAction::CopyClipboard(index),
@@ -1370,7 +1553,9 @@ impl StockBar {
                 };
                 self.draw_icon_and_label(frame, inner, Symbol::Play, label, LABEL)?;
             }
-            Item::Forecast => self.draw_forecast(frame, bounds, &system.agenda.forecast)?,
+            Item::Forecast => {
+                self.draw_forecast(frame, bounds, &system.agenda.forecast, system.agenda.animation_ms)?;
+            }
             Item::SystemMeter if !system.agenda.is_empty() => {
                 // next appointment and weather instead of the CPU meter, which stays on
                 // the system page (a touch still opens it): redrawn at most once a minute
@@ -1652,6 +1837,7 @@ impl StockBar {
         frame: &mut Xrgb8888Frame<'_>,
         bounds: Rectangle,
         forecast: &[crate::agenda::Forecast],
+        animation_ms: Option<u32>,
     ) -> Result<(), StockSliceError> {
         let count = u32::try_from(forecast.len()).unwrap_or(1).max(1);
         let cell = bounds.width / count;
@@ -1662,14 +1848,51 @@ impl StockBar {
                 ..bounds
             };
             let text = format!("{} {}°", hour.label, hour.celsius);
-            self.draw_icon_and_label(frame, cell_bounds, weather_symbol(hour.icon), &text, LABEL)?;
+            // each hour starts its loops a little later: the drops do not fall in step
+            let animation = animation_ms.map(|ms| ms + index * 230);
+            self.draw_weather_and_label(frame, cell_bounds, hour.icon, &text, animation)?;
         }
         Ok(())
     }
 
-    /// Main page: calendar icon and « Demain 15:00 · Titre » on the left, weather
-    /// icon and temperature on the right. An appointment within the hour (or under
-    /// way) is drawn in the accent colour.
+    /// Weather icon (animated while `animation` runs) followed by `text`, centred.
+    fn draw_weather_and_label(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        icon: crate::agenda::WeatherIcon,
+        text: &str,
+        animation: Option<u32>,
+    ) -> Result<(), StockSliceError> {
+        let icon_width = self.scaled_x(44).min(bounds.width);
+        let (text_width, _) = stock_art::text_mask(text, bounds.width.saturating_sub(icon_width));
+        let left = bounds.x + bounds.width.saturating_sub(icon_width + text_width) / 2;
+        draw_weather_icon(
+            frame,
+            Rectangle {
+                x: left,
+                width: icon_width,
+                ..bounds
+            },
+            icon,
+            animation,
+        )?;
+        stock_art::draw_text(
+            frame,
+            Rectangle {
+                x: left + icon_width,
+                width: text_width.max(1),
+                ..bounds
+            },
+            text,
+            LABEL,
+            Align::Left,
+        )?;
+        Ok(())
+    }
+
+    /// Main page: calendar icon and « Demain 15:00 · Titre ». An appointment within
+    /// the hour (or under way) is drawn in the accent colour.
     fn draw_agenda(
         self,
         frame: &mut Xrgb8888Frame<'_>,
@@ -1678,35 +1901,8 @@ impl StockBar {
     ) -> Result<(), StockSliceError> {
         let margin = self.scaled_x(14);
         let icon = self.scaled_x(44).min(bounds.width);
-        let mut right = bounds.x + bounds.width.saturating_sub(margin);
-        if let Some(weather) = agenda.weather {
-            let text = format!("{}°", weather.celsius);
-            let (text_width, _) = stock_art::text_mask(&text, self.scaled_x(90));
-            let text_x = right.saturating_sub(text_width);
-            stock_art::draw_text(
-                frame,
-                Rectangle {
-                    x: text_x,
-                    width: text_width.max(1),
-                    ..bounds
-                },
-                &text,
-                LABEL,
-                Align::Left,
-            )?;
-            let icon_x = text_x.saturating_sub(icon);
-            stock_art::draw_symbol(
-                frame,
-                Rectangle {
-                    x: icon_x,
-                    width: icon,
-                    ..bounds
-                },
-                weather_symbol(weather.icon),
-                LABEL,
-            )?;
-            right = icon_x.saturating_sub(self.scaled_x(12));
-        }
+        // the weather lives on the forecast plate: the agenda keeps the whole width
+        let right = bounds.x + bounds.width.saturating_sub(margin);
         let left = bounds.x + margin / 2;
         let (text, color) = match agenda.event_text() {
             Some(text) => {
@@ -3194,6 +3390,35 @@ mod tests {
             }
             std::fs::write(format!("{dir}/touchbar-{name}.ppm"), ppm).unwrap();
         }
+        // weather animation: a few frames of rain, snow and storm (for a GIF)
+        for (set, sample, step) in [
+            ("anim", "forecast 22h 3 showers\nforecast 1h -1 snow\nforecast 4h 8 storm\n"),
+            ("anim2", "forecast 14h 12 clear\nforecast 23h 4 clear-night\nforecast 7h 2 fog\n"),
+        ]
+        .into_iter()
+        .flat_map(|sample| (0..30_u32).map(move |step| (sample, step)))
+        .map(|((set, sample), step)| (set, sample, step))
+        {
+            let mut agenda = crate::agenda::parse(sample);
+            agenda.minute = (1_796_133_600 - 17 * 3600) / 60;
+            agenda.animation_ms = Some(step * 40);
+            let resting = SystemInfo {
+                agenda,
+                now_playing: None,
+                ..system.clone()
+            };
+            let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+            let mut frame = Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+            bar_forecast
+                .with_page(Page::Main)
+                .render_page(&mut frame, false, idle, None, &[], &resting)
+                .unwrap();
+            let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
+            for chunk in pixels.chunks_exact(4) {
+                ppm.extend_from_slice(&[chunk[2], chunk[1], chunk[0]]);
+            }
+            std::fs::write(format!("{dir}/touchbar-{set}-{step:02}.ppm"), ppm).unwrap();
+        }
     }
 
     #[test]
@@ -3219,7 +3444,17 @@ mod tests {
         assert!(items(plain, false).contains(&Item::MediaPlayPause));
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, plain).unwrap().with_forecast(true);
         let forecast = bar.page_items().into_iter().find(|item| item.item == Item::Forecast).unwrap().bounds;
-        assert_eq!(bar.action_at(at(forecast.x + forecast.width / 2), false), None);
+        assert_eq!(
+            bar.action_at(at(forecast.x + forecast.width / 2), false),
+            Some(StockAction::AnimateWeather)
+        );
+        // the agenda opens the calendar, the CPU meter the system page
+        let meter = |bar: StockBar| {
+            let meter = bar.page_items().into_iter().find(|item| item.item == Item::SystemMeter).unwrap().bounds;
+            bar.action_at(at(meter.x + meter.width / 2), false)
+        };
+        assert_eq!(meter(bar.with_agenda(true)), Some(StockAction::OpenCalendar));
+        assert_eq!(meter(bar), Some(StockAction::OpenPage(Page::System)));
     }
 
     #[test]

@@ -44,6 +44,10 @@ const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// With nothing animating, the loop sleeps on the socket this long at most:
 /// touches and acks still wake it at once; provider and overlay polls lag ≤ 100 ms.
 const IDLE_RECEIVE_WAIT: Duration = Duration::from_millis(100);
+/// Weather animation: played this long (touch on the forecast, new weather, panel
+/// waking up), one drawn step every `WEATHER_FRAME` (25 frames/s), still otherwise.
+const WEATHER_ANIMATION: Duration = Duration::from_secs(5);
+const WEATHER_FRAME: u32 = 40;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const VOLUME_STEP_PERCENT: u8 = 6;
@@ -482,6 +486,8 @@ struct RendererSession {
     touched_at: Option<Duration>,
     /// Panel level applied: dimmed after a minute, dark after three.
     panel: IdleLevel,
+    /// Start of the weather animation under way.
+    weather_animation: Option<Duration>,
     in_flight: Option<InFlightFrame>,
     next_frame_id: u64,
     request_ids: RequestIds,
@@ -566,6 +572,7 @@ impl RendererSession {
             desktop_idle: IdleLevel::Active,
             touched_at: None,
             panel: IdleLevel::Active,
+            weather_animation: None,
             in_flight: None,
             next_frame_id: FIRST_FRAME_ID,
             request_ids,
@@ -869,6 +876,14 @@ impl RendererSession {
             }
             StockAction::MediaNext => {
                 dispatch_desktop(provider, DesktopAction::MediaNext);
+                Ok(())
+            }
+            StockAction::OpenCalendar => {
+                dispatch_desktop(provider, DesktopAction::OpenCalendar);
+                Ok(())
+            }
+            StockAction::AnimateWeather => {
+                self.start_weather_animation(self.now);
                 Ok(())
             }
             StockAction::ToggleApps => {
@@ -1299,6 +1314,7 @@ impl RendererSession {
         self.advance_clipboard(provider);
         self.advance_player(now, provider);
         self.advance_system(now);
+        self.advance_weather_animation(now);
         if !self.display_off && self.input.take_long_press(now) {
             self.set_page(Page::System);
         }
@@ -1351,7 +1367,43 @@ impl RendererSession {
             if level == IdleLevel::Off {
                 self.input.cancel_touches();
             }
+            let waking = level == IdleLevel::Active;
             self.panel = level;
+            self.dirty = true;
+            if waking {
+                self.start_weather_animation(now);
+            }
+        }
+    }
+
+    /// Plays the weather animation on the main page, when there is weather to show.
+    fn start_weather_animation(&mut self, now: Duration) {
+        let agenda = &self.system.agenda;
+        if self.stock.page() == Page::Main && (agenda.weather.is_some() || !agenda.forecast.is_empty()) {
+            self.weather_animation = Some(now);
+        }
+    }
+
+    /// One animation step per `WEATHER_FRAME`; stops (one still frame) after
+    /// `WEATHER_ANIMATION`, off the main page, or on a dimmed or dark panel.
+    fn advance_weather_animation(&mut self, now: Duration) {
+        let Some(start) = self.weather_animation else {
+            return;
+        };
+        let elapsed = now.saturating_sub(start);
+        let running = elapsed < WEATHER_ANIMATION
+            && self.stock.page() == Page::Main
+            && self.panel == IdleLevel::Active
+            && !self.display_off;
+        let step = running.then(|| {
+            let ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+            ms - ms % WEATHER_FRAME
+        });
+        if !running {
+            self.weather_animation = None;
+        }
+        if self.system.agenda.animation_ms != step {
+            self.system.agenda.animation_ms = step;
             self.dirty = true;
         }
     }
@@ -1512,6 +1564,7 @@ impl RendererSession {
             || self.shown_levels.keyboard_backlight != self.levels.keyboard_backlight
             || self.shown_levels.volume != self.levels.volume
             || self.stock.audio_open() != self.audio_target
+            || self.weather_animation.is_some()
     }
 
     /// Starts unfolding (`AUDIO_OPEN`) or folding (0) the main-page volume.
@@ -1754,7 +1807,14 @@ impl RendererSession {
         let main = self.stock.page() == Page::Main;
         if main {
             // a stat every tick, a parse only when `t1-agenda` rewrote its file
+            let animation_ms = self.system.agenda.animation_ms;
             self.system.agenda = self.agenda.read();
+            self.system.agenda.animation_ms = animation_ms;
+            if self.system.agenda.weather != before.agenda.weather
+                || self.system.agenda.forecast != before.agenda.forecast
+            {
+                self.start_weather_animation(now);
+            }
         }
         // the main page shows the agenda when there is one: no CPU sampling there,
         // the meter (and its history) belongs to the system page
@@ -1775,7 +1835,13 @@ impl RendererSession {
         let plexamp = reading && crate::native_status::plexamp();
         // no player: the forecast takes the media keys' place on the main page
         let forecast = !self.system.agenda.forecast.is_empty();
-        let stock = self.stock.with_plexamp(plexamp).with_reading(reading).with_forecast(forecast);
+        let agenda = !self.system.agenda.is_empty();
+        let stock = self
+            .stock
+            .with_plexamp(plexamp)
+            .with_reading(reading)
+            .with_forecast(forecast)
+            .with_agenda(agenda);
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
             self.input.set_stock(stock);
@@ -1863,7 +1929,8 @@ impl RendererSession {
         .with_audio_open(self.stock.audio_open())
         // kept across a rebuild (a player appearing): no media keys flash meanwhile
         .with_reading(self.stock.reading())
-        .with_forecast(self.stock.forecast());
+        .with_forecast(self.stock.forecast())
+        .with_agenda(self.stock.agenda());
         self.stock = stock;
         self.input.set_stock(stock);
         self.adopt_levels(state);
@@ -2593,6 +2660,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::MediaPlayPause
         | StockAction::MediaNext
         | StockAction::ToggleApps
+        | StockAction::AnimateWeather
+        | StockAction::OpenCalendar
         | StockAction::LaunchApp(_)
         | StockAction::OpenPage(_)
         | StockAction::ClosePage

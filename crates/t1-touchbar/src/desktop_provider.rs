@@ -164,6 +164,8 @@ pub enum DesktopAction {
     ShowKeyboardBacklight,
     /// Launches the application on this line of the provider's list.
     LaunchApp(u8),
+    /// Opens the calendar application (touch on the main-page agenda).
+    OpenCalendar,
     /// Absolute display brightness and keyboard backlight, in percent (sliders).
     SetDisplayBrightness(u8),
     SetKeyboardBacklight(u8),
@@ -562,6 +564,9 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         }
         ProviderOperation::Desktop(DesktopAction::ShowKeyboardBacklight) => {
             arguments.push(OsString::from("show-keyboard-backlight"));
+        }
+        ProviderOperation::Desktop(DesktopAction::OpenCalendar) => {
+            arguments.push(OsString::from("open-calendar"));
         }
         ProviderOperation::Desktop(DesktopAction::LaunchApp(index)) => {
             arguments.push(OsString::from("launch-app"));
