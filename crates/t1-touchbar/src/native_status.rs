@@ -181,6 +181,7 @@ impl NativeStatus {
                 .and_then(read_number)
                 .map(|limit| limit == 0 || limit >= 100),
             theme: self.theme(),
+            headset_battery: headset_battery(Path::new(POWER_SUPPLY_CLASS)),
             ..DesktopState::default()
         };
         if self.player_state(&mut state) {
@@ -501,6 +502,59 @@ fn keyboard_backlight_dir() -> PathBuf {
 }
 
 /// Charge limit attribute of the system battery, if the driver offers one.
+const POWER_SUPPLY_CLASS: &str = "/sys/class/power_supply";
+
+/// Battery of a headset: a device battery (`scope` = Device, e.g. `hidpp_battery_*`
+/// of a Logitech G935) whose USB device also has a sound card. `None` without one,
+/// or while the headset is off (no capacity reported).
+fn headset_battery(class: &Path) -> Option<u8> {
+    std::fs::read_dir(class)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            std::fs::read_to_string(dir.join("scope")).is_ok_and(|scope| scope.trim() == "Device")
+        })
+        .filter(|dir| usb_device_has_sound(&dir.join("device")))
+        .find_map(|dir| battery_percent(&dir))
+}
+
+/// Capacity in percent, or the coarse level when only that is known.
+fn battery_percent(dir: &Path) -> Option<u8> {
+    if let Some(capacity) = read_number(&dir.join("capacity")) {
+        return u8::try_from(capacity.min(100)).ok();
+    }
+    match std::fs::read_to_string(dir.join("capacity_level")).ok()?.trim() {
+        "Full" => Some(100),
+        "High" => Some(75),
+        "Normal" => Some(50),
+        "Low" => Some(20),
+        "Critical" => Some(5),
+        _ => None,
+    }
+}
+
+/// Walks up from a battery's device to its USB device (the directory with
+/// `idVendor`) and looks for a sound card on one of its interfaces.
+fn usb_device_has_sound(device: &Path) -> bool {
+    let Ok(mut dir) = std::fs::canonicalize(device) else {
+        return false;
+    };
+    for _ in 0..8 {
+        if dir.join("idVendor").exists() {
+            return std::fs::read_dir(&dir).is_ok_and(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.path().join("sound").is_dir())
+            });
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    false
+}
+
 fn charge_limit_path() -> Option<PathBuf> {
     std::fs::read_dir("/sys/class/power_supply")
         .ok()?
@@ -794,6 +848,36 @@ mod tests {
 
     use super::*;
     use zbus::zvariant::Value;
+
+    #[test]
+    fn headset_battery_needs_a_device_battery_on_a_usb_device_with_sound() {
+        let root = std::env::temp_dir().join(format!("t1-headset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let usb = root.join("devices/usb1/1-2");
+        let hid = usb.join("1-2:1.3/0003:046D:0A87.0001");
+        std::fs::create_dir_all(usb.join("1-2:1.0/sound/card2")).unwrap();
+        std::fs::create_dir_all(&hid).unwrap();
+        std::fs::write(usb.join("idVendor"), "046d\n").unwrap();
+        let class = root.join("class");
+        let headset = class.join("hidpp_battery_0");
+        let laptop = class.join("BAT0");
+        std::fs::create_dir_all(&headset).unwrap();
+        std::fs::create_dir_all(&laptop).unwrap();
+        std::os::unix::fs::symlink(&hid, headset.join("device")).unwrap();
+        std::fs::write(headset.join("scope"), "Device\n").unwrap();
+        std::fs::write(laptop.join("scope"), "System\n").unwrap();
+        std::fs::write(laptop.join("capacity"), "42\n").unwrap();
+        // headset off: no capacity, nothing shown; the laptop battery never counts
+        assert_eq!(headset_battery(&class), None);
+        std::fs::write(headset.join("capacity_level"), "Normal\n").unwrap();
+        assert_eq!(headset_battery(&class), Some(50));
+        std::fs::write(headset.join("capacity"), "64\n").unwrap();
+        assert_eq!(headset_battery(&class), Some(64));
+        // a mouse (no sound card on its USB device) is not a headset
+        std::fs::remove_dir_all(usb.join("1-2:1.0/sound")).unwrap();
+        assert_eq!(headset_battery(&class), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn calls_are_recognised_from_the_stream_fields() {

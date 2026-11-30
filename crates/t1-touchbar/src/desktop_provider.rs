@@ -106,6 +106,8 @@ pub struct DesktopState {
     /// Modification time (ns) of `$XDG_RUNTIME_DIR/t1bridge-selection`, touched by
     /// a selection watcher whenever the primary selection changes; 0 when absent.
     pub selection: u64,
+    /// Battery of a headset in percent (`hsbat=`); absent without one.
+    pub headset_battery: Option<u8>,
 }
 
 /// Where the default sink plays.
@@ -747,6 +749,7 @@ fn parse_status(output: &[u8]) -> Result<DesktopState, DesktopProviderError> {
             Some(("auto", value)) => state.auto_brightness = Some(parse_flag(value)?),
             Some(("mic", value)) => state.mic_muted = Some(parse_flag(value)?),
             Some(("fx", value)) => state.effects = Some(parse_flag(value)?),
+            Some(("hsbat", value)) => state.headset_battery = Some(parse_percent(value)?),
             Some(("prof", value)) => {
                 state.power_profile = crate::stock_slice::PowerProfile::from_name(value);
             }
@@ -861,7 +864,7 @@ mod tests {
     #[test]
     fn status_parser_reads_optional_level_extras() {
         assert_eq!(
-            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0 mic=1 sink=hp fx=0 theme=dark later=7\n"),
+            parse_status(b"T1BRIDGE-DESKTOP 1 17 42 0 1 play=1 disp=55 kbd=0 out=1 night=1 pos=1500 len=180000 auto=0 mic=1 sink=hp fx=0 hsbat=64 theme=dark later=7\n"),
             Ok(DesktopState {
                 mic_muted: Some(true),
                 output_kind: Some(OutputKind::Headphones),
@@ -874,6 +877,7 @@ mod tests {
                 full_charge: None,
                 theme: Some(crate::stock_slice::ColorTheme::Dark),
                 selection: 0,
+                headset_battery: Some(64),
                 capabilities: DesktopCapabilities::AUDIO | DesktopCapabilities::DISPLAY_POWER,
                 volume: Some(42),
                 muted: false,
