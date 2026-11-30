@@ -5,6 +5,7 @@ use std::{error::Error, fmt};
 use crate::framebuffer::{FramebufferError, Rectangle, Rgb, Xrgb8888Frame};
 use crate::gesture::{DisplayContact, Gesture};
 use crate::stock_art::{self, Align, AppIcon, Symbol};
+use crate::player::{PlayerOp, Repeat};
 use crate::system_info::{SystemInfo, HISTORY};
 use crate::stock_labels::{self, AlphaMask};
 
@@ -364,6 +365,12 @@ pub enum Page {
     Call,
     /// Clipboard history: opens by itself on a new text selection.
     Clipboard,
+    /// Plexamp: cover, title, waveform, heart and transport keys.
+    Player,
+    /// Plexamp options: shuffle, repeat, queue, artist radio.
+    PlayerMenu,
+    /// The next tracks of the Plexamp queue; a touch plays one.
+    PlayerQueue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +414,10 @@ pub enum StockAction {
     ExpandAudio,
     /// Unfolds (or folds back) the power profiles from the battery of the system page.
     TogglePower,
+    /// Plexamp command (play/pause, skip, heart, shuffle, repeat, radio, seek).
+    Player(PlayerOp),
+    /// Plays this entry (0 = next) of the Plexamp queue page.
+    PlayerJump(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -485,6 +496,22 @@ enum Item {
     CallInfo,
     CallMic,
     CallCamera,
+    /// Plexamp page: cover, title and artist.
+    PlayerTrack,
+    /// Waveform with the played part; a touch seeks there.
+    PlayerWave,
+    PlayerLove,
+    PlayerPrevious,
+    PlayerPlayPause,
+    PlayerNext,
+    /// Opens the options page.
+    PlayerMore,
+    PlayerShuffle,
+    PlayerRepeat,
+    PlayerQueueKey,
+    PlayerRadio,
+    /// Plexamp queue entry (0 = next track).
+    QueueEntry(u8),
 }
 
 /// Native position of an element; consecutive elements sharing `group` are
@@ -506,15 +533,16 @@ const fn slot(item: Item, x: u32, width: u32, group: u8) -> Slot {
     }
 }
 
-/// Applications, lights, media and clipboard; the system meter and the volume
-/// follow (`StockBar::main_items`): compact volume key, or unfolded volume.
+/// Applications, lights, clipboard and media; the system meter (the track
+/// while a player plays, next to the media keys) and the volume follow
+/// (`StockBar::main_items`): compact volume key, or unfolded volume.
 const MAIN_PAGE: [Slot; 6] = [
     slot(Item::Apps, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::Lights, 278, 280, 1),
-    slot(Item::MediaPrevious, 574, 152, 2),
-    slot(Item::MediaPlayPause, 734, 152, 2),
-    slot(Item::MediaNext, 894, 152, 2),
-    slot(Item::ClipboardKey, 1_062, 140, 3),
+    slot(Item::ClipboardKey, 574, 140, 2),
+    slot(Item::MediaPrevious, 730, 152, 3),
+    slot(Item::MediaPlayPause, 890, 152, 3),
+    slot(Item::MediaNext, 1_050, 152, 3),
 ];
 /// System meter start; folded, it runs up to the compact volume key.
 const METER_X: u32 = 1_218;
@@ -531,6 +559,21 @@ const METER_MIN_WIDTH: u32 = 80;
 const METER_CONTENT_WIDTH: u32 = 380;
 /// Unfolding in thousandths: 0 = compact key, 1000 = mute + slider + output.
 pub const AUDIO_OPEN: u16 = 1_000;
+/// Optical centring of ⏮ and ⏭ (see `optical_shift`).
+const OPTICAL_SHIFT: u32 = 4;
+/// Elapsed (left) and remaining (right) time on each side of the waveform.
+const WAVE_TIME_ZONE: u32 = 84;
+/// Waveform played part without a cover colour.
+const WAVE_PLAYED: Rgb = Rgb {
+    red: 229,
+    green: 160,
+    blue: 13,
+};
+const LOVED: Rgb = Rgb {
+    red: 255,
+    green: 69,
+    blue: 88,
+};
 
 /// Clipboard history: the four newest entries; a touch copies one back.
 const CLIPBOARD_PAGE: [Slot; 5] = [
@@ -539,6 +582,36 @@ const CLIPBOARD_PAGE: [Slot; 5] = [
     slot(Item::ClipEntry(1), 755, 461, 2),
     slot(Item::ClipEntry(2), 1_232, 461, 3),
     slot(Item::ClipEntry(3), 1_709, 461, 4),
+];
+
+/// Plexamp: close | cover and title | waveform | heart | previous, play, next | options.
+const PLAYER_PAGE: [Slot; 8] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::PlayerTrack, 278, 412, 1),
+    slot(Item::PlayerWave, 706, 884, 2),
+    slot(Item::PlayerLove, 1_606, 92, 3),
+    slot(Item::PlayerPrevious, 1_714, 112, 4),
+    slot(Item::PlayerPlayPause, 1_826, 112, 4),
+    slot(Item::PlayerNext, 1_938, 112, 4),
+    slot(Item::PlayerMore, 2_066, 104, 5),
+];
+
+/// Plexamp options; the close key leads back to the player page.
+const PLAYER_MENU_PAGE: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::PlayerShuffle, 278, 461, 1),
+    slot(Item::PlayerRepeat, 755, 461, 2),
+    slot(Item::PlayerQueueKey, 1_232, 461, 3),
+    slot(Item::PlayerRadio, 1_709, 461, 4),
+];
+
+/// The next four tracks of the Plexamp queue.
+const PLAYER_QUEUE_PAGE: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::QueueEntry(0), 278, 461, 1),
+    slot(Item::QueueEntry(1), 755, 461, 2),
+    slot(Item::QueueEntry(2), 1_232, 461, 3),
+    slot(Item::QueueEntry(3), 1_709, 461, 4),
 ];
 
 const VOLUME_PAGE: [Slot; 6] = [
@@ -655,6 +728,8 @@ pub struct StockBar {
     page: Page,
     /// A call is in progress: the main-page meter becomes a way back to the call page.
     call_active: bool,
+    /// Plexamp is the player: the main-page meter (showing the track) opens its page.
+    plexamp: bool,
     /// Unfolding of the main-page volume, or of the system-page power profiles
     /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
@@ -679,6 +754,7 @@ impl StockBar {
                 app_count: 0,
                 page: Page::Main,
                 call_active: false,
+                plexamp: false,
                 audio_open: 0,
             })
         }
@@ -723,11 +799,22 @@ impl StockBar {
         }
     }
 
+    /// Same bar knowing whether the player followed is Plexamp.
+    #[must_use]
+    pub const fn with_plexamp(self, plexamp: bool) -> Self {
+        Self { plexamp, ..self }
+    }
+
     /// Same bar with the main-page volume unfolded to `permille` thousandths.
     #[must_use]
     pub const fn with_audio_open(self, permille: u16) -> Self {
         let audio_open = if permille > AUDIO_OPEN { AUDIO_OPEN } else { permille };
         Self { audio_open, ..self }
+    }
+
+    #[must_use]
+    pub const fn plexamp(self) -> bool {
+        self.plexamp
     }
 
     #[must_use]
@@ -927,6 +1014,7 @@ impl StockBar {
             Item::MediaPlayPause => StockAction::MediaPlayPause,
             Item::MediaNext => StockAction::MediaNext,
             Item::SystemMeter if self.call_active => StockAction::OpenPage(Page::Call),
+            Item::SystemMeter if self.plexamp => StockAction::OpenPage(Page::Player),
             Item::SystemMeter => StockAction::OpenPage(Page::System),
             Item::ClipboardKey => StockAction::OpenPage(Page::Clipboard),
             Item::ClipEntry(index) => StockAction::CopyClipboard(index),
@@ -955,6 +1043,18 @@ impl StockBar {
             Item::FullCharge => StockAction::ToggleFullCharge,
             Item::Theme(theme) => StockAction::SetTheme(theme),
             Item::BatteryInfo if matches!(self.page, Page::System) => StockAction::TogglePower,
+            Item::PlayerTrack => StockAction::OpenPage(Page::PlayerQueue),
+            Item::PlayerWave => StockAction::Player(PlayerOp::Seek(self.wave_permille(item.bounds, x))),
+            Item::PlayerLove => StockAction::Player(PlayerOp::Love),
+            Item::PlayerPrevious => StockAction::Player(PlayerOp::Previous),
+            Item::PlayerPlayPause => StockAction::Player(PlayerOp::PlayPause),
+            Item::PlayerNext => StockAction::Player(PlayerOp::Next),
+            Item::PlayerMore => StockAction::OpenPage(Page::PlayerMenu),
+            Item::PlayerShuffle => StockAction::Player(PlayerOp::Shuffle),
+            Item::PlayerRepeat => StockAction::Player(PlayerOp::Repeat),
+            Item::PlayerQueueKey => StockAction::OpenPage(Page::PlayerQueue),
+            Item::PlayerRadio => StockAction::Player(PlayerOp::Radio),
+            Item::QueueEntry(index) => StockAction::PlayerJump(index),
             Item::CpuGraph
             | Item::Thermal
             | Item::Memory
@@ -966,6 +1066,23 @@ impl StockBar {
                 return None;
             }
         })
+    }
+
+    /// Bars of the waveform: between the elapsed and remaining times.
+    fn wave_track(self, bounds: Rectangle) -> Rectangle {
+        let side = self.scaled_x(WAVE_TIME_ZONE);
+        Rectangle {
+            x: bounds.x + side,
+            width: bounds.width.saturating_sub(2 * side).max(1),
+            ..bounds
+        }
+    }
+
+    /// Position in thousandths of the track under `x` on the waveform.
+    fn wave_permille(self, bounds: Rectangle, x: u32) -> u16 {
+        let track = self.wave_track(bounds);
+        let offset = x.saturating_sub(track.x).min(track.width);
+        u16::try_from(u64::from(offset) * 1_000 / u64::from(track.width)).unwrap_or(1_000)
     }
 
     /// Track of a slider (or of the volume key): between the icon and the value.
@@ -1037,7 +1154,9 @@ impl StockBar {
                 self.draw_highlight(frame, *item, levels, pressed)?;
                 self.draw_item(frame, *item, levels, system)?;
             }
+            // no second gauge when the Plexamp reading next to it shows the progress
             if head.item == Item::MediaPrevious
+                && !(self.plexamp && system.player.present)
                 && let Some(progress) = levels.progress
             {
                 self.draw_gauge(frame, capsule, progress, PROGRESS_FILL)?;
@@ -1058,7 +1177,8 @@ impl StockBar {
         let is_pressed = !is_slider(item.item)
             && pressed.is_some()
             && pressed == self.item_action(item, item.bounds.x);
-        let playing = item.item == Item::MediaPlayPause && matches!(levels.playing, Some(true));
+        let playing = matches!(item.item, Item::MediaPlayPause | Item::PlayerPlayPause)
+            && matches!(levels.playing, Some(true));
         let (top, bottom) = match (is_pressed, playing) {
             (true, false) => (PRESSED_TOP, PRESSED_BOTTOM),
             (true, true) => (PLAYING_PRESSED_TOP, PLAYING_PRESSED_BOTTOM),
@@ -1153,7 +1273,9 @@ impl StockBar {
                     }
                 }
             }
-            Item::MediaPrevious => stock_art::draw_symbol(frame, bounds, Symbol::Previous, LABEL)?,
+            Item::MediaPrevious | Item::PlayerPrevious => {
+                stock_art::draw_symbol(frame, self.optical_shift(bounds, false), Symbol::Previous, LABEL)?;
+            }
             Item::MediaPlayPause => {
                 let symbol = match levels.playing {
                     Some(true) => Symbol::Pause,
@@ -1162,7 +1284,9 @@ impl StockBar {
                 };
                 stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
             }
-            Item::MediaNext => stock_art::draw_symbol(frame, bounds, Symbol::Next, LABEL)?,
+            Item::MediaNext | Item::PlayerNext => {
+                stock_art::draw_symbol(frame, self.optical_shift(bounds, true), Symbol::Next, LABEL)?;
+            }
             Item::SystemMeter if bounds.width < self.scaled_x(METER_CONTENT_WIDTH) => {}
             Item::SystemMeter if levels.call.is_some() => {
                 // during a call the meter shows the call and leads back to its page
@@ -1171,6 +1295,11 @@ impl StockBar {
                 let text = format!("{app} · {minutes}:{seconds:02}");
                 let color = if levels.mic_muted == Some(true) { MUTED_LABEL } else { PROGRESS_FILL };
                 self.draw_icon_and_label(frame, bounds, Symbol::Call, &text, color)?;
+            }
+            Item::SystemMeter if self.plexamp && system.player.present => {
+                // Plexamp: cover, title over artist and the progress in the cover colour;
+                // a touch opens its page
+                self.draw_now_playing(frame, bounds, system)?;
             }
             Item::SystemMeter
                 if levels.playing == Some(true) && system.now_playing.is_some() =>
@@ -1210,6 +1339,57 @@ impl StockBar {
                 };
                 stock_art::draw_text(frame, zone, &text, LABEL, Align::Right)?;
             }
+            Item::PlayerTrack => self.draw_track(frame, bounds, system)?,
+            Item::PlayerWave => self.draw_wave(frame, bounds, system)?,
+            Item::PlayerLove => {
+                let player = &system.player;
+                let (symbol, color) = match (player.server, player.loved) {
+                    (false, _) => (Symbol::HeartOutline, DIM_LABEL),
+                    (true, true) => (Symbol::Heart, LOVED),
+                    (true, false) => (Symbol::HeartOutline, LABEL),
+                };
+                stock_art::draw_symbol(frame, bounds, symbol, color)?;
+            }
+            Item::PlayerPlayPause => {
+                let symbol = if system.player.playing { Symbol::Pause } else { Symbol::Play };
+                stock_art::draw_symbol(frame, bounds, symbol, LABEL)?;
+            }
+            Item::PlayerMore => stock_art::draw_symbol(frame, bounds, Symbol::More, LABEL)?,
+            Item::PlayerShuffle => {
+                let color = if system.player.shuffle { self.accent(system) } else { LABEL };
+                let text = if system.player.shuffle { "Aléatoire" } else { "Dans l’ordre" };
+                self.draw_icon_and_label(frame, bounds, Symbol::Shuffle, text, color)?;
+            }
+            Item::PlayerRepeat => {
+                let (symbol, text, color) = match system.player.repeat {
+                    Repeat::Off => (Symbol::Repeat, "Sans répétition", LABEL),
+                    Repeat::All => (Symbol::Repeat, "Répéter la file", self.accent(system)),
+                    Repeat::One => (Symbol::RepeatOne, "Répéter le titre", self.accent(system)),
+                };
+                self.draw_icon_and_label(frame, bounds, symbol, text, color)?;
+            }
+            Item::PlayerQueueKey => {
+                let color = if system.player.server { LABEL } else { DIM_LABEL };
+                self.draw_icon_and_label(frame, bounds, Symbol::Queue, "File d’attente", color)?;
+            }
+            Item::PlayerRadio => {
+                let color = if system.player.server { LABEL } else { DIM_LABEL };
+                self.draw_icon_and_label(frame, bounds, Symbol::Radio, "Radio de l’artiste", color)?;
+            }
+            Item::QueueEntry(index) => match system.player.queue.get(usize::from(index)) {
+                Some(entry) => self.draw_cover_and_lines(
+                    frame,
+                    bounds,
+                    entry.cover.as_deref(),
+                    &entry.title,
+                    &entry.artist,
+                )?,
+                None if index == 0 => {
+                    let text = if system.player.server { "File vide" } else { "Serveur Plex injoignable" };
+                    stock_art::draw_text(frame, bounds, text, DIM_LABEL, Align::Center)?;
+                }
+                None => {}
+            },
             Item::Mute => {
                 let color = if levels.muted { MUTED_LABEL } else { volume_color };
                 stock_art::draw_symbol(frame, bounds, Symbol::Mute, color)?;
@@ -1491,6 +1671,190 @@ impl StockBar {
 
     /// CPU history as bars, newest on the right, coloured by load, on a square-root
     /// scale so that light loads stay readable.
+    /// ⏮ and ⏭ carry their weight in the triangle, opposite the thin bar: centred by
+    /// their box they look off-centre, so they move a little toward the bar.
+    fn optical_shift(self, bounds: Rectangle, right: bool) -> Rectangle {
+        let shift = self.scaled_x(OPTICAL_SHIFT);
+        Rectangle {
+            x: if right { bounds.x + shift } else { bounds.x.saturating_sub(shift) },
+            ..bounds
+        }
+    }
+
+    /// Played part colour: the cover's, else the Plexamp orange.
+    fn accent(self, system: &SystemInfo) -> Rgb {
+        system.player.accent.unwrap_or(WAVE_PLAYED)
+    }
+
+    /// Cover on the left, then two lines (title, then artist dimmed); one line
+    /// when the plate is too short for two.
+    fn draw_cover_and_lines(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        cover: Option<&AppIcon>,
+        first: &str,
+        second: &str,
+    ) -> Result<(), StockSliceError> {
+        let pad = self.scaled_x(4);
+        let side = bounds.height;
+        let text_x = if let Some(cover) = cover {
+            stock_art::draw_app_icon(
+                frame,
+                Rectangle {
+                    x: bounds.x + pad,
+                    width: side,
+                    ..bounds
+                },
+                cover,
+            )?;
+            bounds.x + pad + side + self.scaled_x(8)
+        } else {
+            bounds.x + self.scaled_x(16)
+        };
+        let text = Rectangle {
+            x: text_x,
+            width: (bounds.x + bounds.width).saturating_sub(text_x + self.scaled_x(12)).max(1),
+            ..bounds
+        };
+        let line = crate::overlay_font::LINE_HEIGHT;
+        if second.is_empty() || bounds.height < 2 * line {
+            stock_art::draw_text(frame, text, first, LABEL, Align::Left)?;
+            return Ok(());
+        }
+        let top = bounds.y + (bounds.height - 2 * line) / 2;
+        stock_art::draw_text(frame, Rectangle { y: top, height: line, ..text }, first, LABEL, Align::Left)?;
+        stock_art::draw_text(
+            frame,
+            Rectangle { y: top + line, height: line, ..text },
+            second,
+            DIM_LABEL,
+            Align::Left,
+        )?;
+        Ok(())
+    }
+
+    /// Main-bar Plexamp reading: cover, title and artist a little higher than
+    /// centred, the progress as a thin gauge under the text.
+    fn draw_now_playing(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let player = &system.player;
+        let pad = self.scaled_x(4);
+        let side = bounds.height;
+        let mut text_x = bounds.x + self.scaled_x(16);
+        if let Some(cover) = player.cover.as_deref() {
+            let zone = Rectangle { x: bounds.x + pad, width: side, ..bounds };
+            stock_art::draw_app_icon(frame, zone, cover)?;
+            text_x = bounds.x + pad + side + self.scaled_x(8);
+        }
+        let right = bounds.x + bounds.width - self.scaled_x(16);
+        let text = Rectangle { x: text_x, width: right.saturating_sub(text_x).max(1), ..bounds };
+        let line = crate::overlay_font::LINE_HEIGHT;
+        if bounds.height < 2 * line + self.scaled_y(6) {
+            stock_art::draw_text(frame, text, &player.title, LABEL, Align::Left)?;
+            return Ok(());
+        }
+        let top = bounds.y + self.scaled_y(1);
+        stock_art::draw_text(frame, Rectangle { y: top, height: line, ..text }, &player.title, LABEL, Align::Left)?;
+        stock_art::draw_text(
+            frame,
+            Rectangle { y: top + line - self.scaled_y(3), height: line, ..text },
+            &player.artist,
+            DIM_LABEL,
+            Align::Left,
+        )?;
+        let gauge = Rectangle {
+            x: text.x - self.scaled_x(GAUGE_MARGIN),
+            width: text.width + 2 * self.scaled_x(GAUGE_MARGIN),
+            ..bounds
+        };
+        self.draw_gauge(frame, gauge, player.progress(system.player_position_ms), self.accent(system))?;
+        Ok(())
+    }
+
+    fn draw_track(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let player = &system.player;
+        if !player.present {
+            stock_art::draw_text(frame, bounds, "Plexamp à l’arrêt", DIM_LABEL, Align::Center)?;
+            return Ok(());
+        }
+        self.draw_cover_and_lines(frame, bounds, player.cover.as_deref(), &player.title, &player.artist)
+    }
+
+    /// Loudness bars, the played part in the cover colour, with the elapsed and
+    /// remaining times; a thin gauge when the server gave no waveform.
+    fn draw_wave(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        bounds: Rectangle,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let player = &system.player;
+        if !player.present {
+            return Ok(());
+        }
+        let position = system.player_position_ms;
+        let progress = u32::from(player.progress(position));
+        let accent = self.accent(system);
+        let side = self.scaled_x(WAVE_TIME_ZONE);
+        let left = Rectangle { width: side.saturating_sub(self.scaled_x(10)), ..bounds };
+        let right = Rectangle {
+            x: bounds.x + bounds.width.saturating_sub(side) + self.scaled_x(10),
+            width: side.saturating_sub(self.scaled_x(10)),
+            ..bounds
+        };
+        stock_art::draw_text(frame, left, &clock(position), LABEL, Align::Right)?;
+        let remaining = player.duration_ms.saturating_sub(position);
+        stock_art::draw_text(frame, right, &format!("-{}", clock(remaining)), DIM_LABEL, Align::Left)?;
+        let track = self.wave_track(bounds);
+        let track = Rectangle {
+            x: track.x + self.scaled_x(8),
+            width: track.width.saturating_sub(self.scaled_x(16)).max(1),
+            ..track
+        };
+        if player.wave.is_empty() {
+            let height = self.scaled_y(4).max(1);
+            let y = bounds.y + (bounds.height - height) / 2;
+            frame.fill_rectangle(Rectangle { y, height, ..track }, SLIDER_TRACK)?;
+            let played = track.width * progress / 1_000;
+            if played > 0 {
+                frame.fill_rectangle(Rectangle { y, height, width: played, ..track }, accent)?;
+            }
+            return Ok(());
+        }
+        let count = u32::try_from(player.wave.len()).unwrap_or(1).max(1);
+        let span = self.scaled_y(44).min(bounds.height).max(2);
+        let middle = bounds.y + bounds.height / 2;
+        let played_bars = count * progress / 1_000;
+        for (index, level) in player.wave.iter().enumerate() {
+            let index = u32::try_from(index).unwrap_or(0);
+            let start = track.x + ceiling_partition(index, track.width, count);
+            let end = track.x + ceiling_partition(index + 1, track.width, count);
+            let width = (end - start).saturating_sub(self.scaled_x(3).max(1)).max(1);
+            let height = (span * u32::from(*level) / 255).max(2);
+            let color = if index < played_bars { accent } else { SLIDER_TRACK };
+            frame.fill_rectangle(
+                Rectangle {
+                    x: start,
+                    y: middle - height / 2,
+                    width,
+                    height,
+                },
+                color,
+            )?;
+        }
+        Ok(())
+    }
+
     fn draw_history(
         self,
         frame: &mut Xrgb8888Frame<'_>,
@@ -1847,6 +2211,9 @@ impl StockBar {
             }
             Page::Call => &CALL_PAGE,
             Page::Clipboard => &CLIPBOARD_PAGE,
+            Page::Player => &PLAYER_PAGE,
+            Page::PlayerMenu => &PLAYER_MENU_PAGE,
+            Page::PlayerQueue => &PLAYER_QUEUE_PAGE,
         };
         slots
             .iter()
@@ -1901,7 +2268,19 @@ impl StockBar {
             | Item::FullCharge
             | Item::Theme(_)
             | Item::CallInfo
-            | Item::CallCamera => true,
+            | Item::CallCamera
+            | Item::PlayerTrack
+            | Item::PlayerWave
+            | Item::PlayerLove
+            | Item::PlayerPrevious
+            | Item::PlayerPlayPause
+            | Item::PlayerNext
+            | Item::PlayerMore
+            | Item::PlayerShuffle
+            | Item::PlayerRepeat
+            | Item::PlayerQueueKey
+            | Item::PlayerRadio
+            | Item::QueueEntry(_) => true,
         }
     }
 
@@ -1933,6 +2312,17 @@ fn scale(value: u32, extent: u32, native_extent: u32) -> u32 {
             / u64::from(native_extent),
     )
     .unwrap_or(extent)
+}
+
+/// « m:ss » (or « h:mm:ss ») of a duration in milliseconds.
+fn clock(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    let (hours, minutes, seconds) = (seconds / 3_600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 fn ceiling_partition(index: u32, extent: u32, count: u32) -> u32 {
@@ -2172,10 +2562,10 @@ mod tests {
         let expected = [
             (Item::Apps, Some(StockAction::ToggleApps)),
             (Item::Lights, Some(StockAction::OpenPage(Page::Lights))),
+            (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
             (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
             (Item::MediaNext, Some(StockAction::MediaNext)),
-            (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::SystemMeter, Some(StockAction::OpenPage(Page::System))),
             (Item::AudioKey, Some(StockAction::ExpandAudio)),
         ];
@@ -2349,6 +2739,76 @@ mod tests {
         assert_eq!(bar.unwrap().with_page(Page::Apps).page(), Page::Main);
     }
 
+    #[test]
+    fn player_pages_lay_out_and_map_their_keys() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
+        // the meter opens the Plexamp page only while it shows a Plexamp track
+        let main = bar.page_items();
+        let meter = main.iter().find(|item| item.item == Item::SystemMeter).unwrap().bounds;
+        assert_eq!(bar.action_at(at(meter.x + 20), false), Some(StockAction::OpenPage(Page::System)));
+        assert_eq!(
+            bar.with_plexamp(true).action_at(at(meter.x + 20), false),
+            Some(StockAction::OpenPage(Page::Player))
+        );
+        for page in [Page::Player, Page::PlayerMenu, Page::PlayerQueue] {
+            let bar = bar.with_page(page);
+            let items = bar.page_items();
+            assert_eq!(items[0].item, Item::Close);
+            assert_eq!(bar.action_at(at(APPS_CLOSE_X + 10), false), Some(StockAction::ClosePage));
+            for pair in items.windows(2) {
+                assert!(pair[0].bounds.x + pair[0].bounds.width <= pair[1].bounds.x);
+            }
+            let last = items.last().unwrap().bounds;
+            assert!(last.x + last.width <= NATIVE_WIDTH);
+        }
+        let player = bar.with_page(Page::Player);
+        let key = |item| player.page_items().into_iter().find(|laid| laid.item == item).unwrap().bounds;
+        let tap = |item| player.action_at(at(key(item).x + key(item).width / 2), false);
+        assert_eq!(tap(Item::PlayerPlayPause), Some(StockAction::Player(PlayerOp::PlayPause)));
+        assert_eq!(tap(Item::PlayerNext), Some(StockAction::Player(PlayerOp::Next)));
+        assert_eq!(tap(Item::PlayerPrevious), Some(StockAction::Player(PlayerOp::Previous)));
+        assert_eq!(tap(Item::PlayerLove), Some(StockAction::Player(PlayerOp::Love)));
+        assert_eq!(tap(Item::PlayerMore), Some(StockAction::OpenPage(Page::PlayerMenu)));
+        assert_eq!(tap(Item::PlayerTrack), Some(StockAction::OpenPage(Page::PlayerQueue)));
+        // the waveform seeks: its ends are 0 and the end of the track
+        let wave = key(Item::PlayerWave);
+        let track = player.wave_track(wave);
+        assert_eq!(player.action_at(at(track.x), false), Some(StockAction::Player(PlayerOp::Seek(0))));
+        assert_eq!(
+            player.action_at(at(track.x + track.width / 2), false),
+            Some(StockAction::Player(PlayerOp::Seek(500)))
+        );
+        assert_eq!(
+            player.action_at(at(wave.x + wave.width - 2), false),
+            Some(StockAction::Player(PlayerOp::Seek(1_000)))
+        );
+        let menu = bar.with_page(Page::PlayerMenu);
+        let actions: Vec<_> = menu
+            .page_items()
+            .iter()
+            .skip(1)
+            .map(|item| menu.action_at(at(item.bounds.x + 30), false))
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                Some(StockAction::Player(PlayerOp::Shuffle)),
+                Some(StockAction::Player(PlayerOp::Repeat)),
+                Some(StockAction::OpenPage(Page::PlayerQueue)),
+                Some(StockAction::Player(PlayerOp::Radio)),
+            ]
+        );
+        let queue = bar.with_page(Page::PlayerQueue);
+        for (index, item) in queue.page_items().iter().skip(1).enumerate() {
+            assert_eq!(
+                queue.action_at(at(item.bounds.x + 30), false),
+                Some(StockAction::PlayerJump(u8::try_from(index).unwrap()))
+            );
+        }
+        assert_eq!(clock(61_500), "1:01");
+        assert_eq!(clock(3_725_000), "1:02:05");
+    }
+
     /// `T1_PREVIEW_DIR=/tmp cargo test -p t1-touchbar preview -- --ignored`
     /// writes one PPM image per page, drawn by the real renderer code.
     #[test]
@@ -2409,6 +2869,23 @@ mod tests {
             "Bonjour, les fichiers sont dans le dossier partagé ⏎ Bonne journée".to_owned(),
             "https://github.com/t2linux/linux-t2-patches".to_owned(),
         ];
+        // Plexamp: a real `t1-plexamp state` answer when given, else a made-up one
+        let state = std::env::var("T1_PREVIEW_PLAYER")
+            .ok()
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_else(|| {
+                let wave: String = (0..96_u32)
+                    .map(|i| format!("{:02x}", 60 + (i * 53 % 37) * 5 + if i % 9 < 5 { 40 } else { 0 }))
+                    .collect();
+                format!(
+                    "state playing\ntitle Bohemian Rhapsody\nartist Queen\ntime 128000\nduration 354000\n\
+                     shuffle 1\nrepeat 2\nwave {wave}\nqueue 1\tAnna\tBlankass\t-\n\
+                     queue 2\tMr. Brightside\tThe Killers\t-\nloved 1\naccent e5a00d\nserver 1\n"
+                )
+                .into_bytes()
+            });
+        system.player = crate::player::parse(&state, &mut crate::player::CoverCache::default());
+        system.player_position_ms = system.player.time_ms;
         // headset on USB with its battery, no call: the volume area as seen day to day
         let headset = StockLevels {
             call: None,
@@ -2429,11 +2906,16 @@ mod tests {
             ("system-modes", Page::System, AUDIO_OPEN, levels),
             ("call", Page::Call, 0, levels),
             ("historique", Page::Clipboard, 0, levels),
+            ("plexamp-accueil", Page::Main, 0, headset),
+            ("plexamp", Page::Player, 0, headset),
+            ("plexamp-options", Page::PlayerMenu, 0, headset),
+            ("plexamp-file", Page::PlayerQueue, 0, headset),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             bar.with_page(page)
+                .with_plexamp(name.starts_with("plexamp"))
                 .with_audio_open(open)
                 .render_page(&mut frame, false, levels, None, &[], &system)
                 .unwrap();

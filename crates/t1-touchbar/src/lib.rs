@@ -7,6 +7,7 @@ pub mod gesture;
 mod overlay_font;
 mod overlay_labels;
 pub mod overlay_state;
+pub mod player;
 pub mod renderer_launcher;
 mod stock_art;
 mod stock_icons;

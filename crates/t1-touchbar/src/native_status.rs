@@ -292,6 +292,10 @@ impl NativeStatus {
                 });
             self.player_checked = Some(Instant::now());
         }
+        PLEXAMP.store(
+            self.player.as_deref() == Some("org.mpris.MediaPlayer2.Plexamp"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let Some(player) = self.player.clone() else {
             publish_now_playing(None);
             return false;
@@ -425,6 +429,14 @@ fn publish_now_playing(label: Option<String>) {
     if let Ok(mut slot) = NOW_PLAYING.lock() {
         *slot = label;
     }
+}
+
+/// The MPRIS player followed is Plexamp (its page can open from the main bar).
+static PLEXAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[must_use]
+pub fn plexamp() -> bool {
+    PLEXAMP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Latest track label seen by the native status, if a player has one.

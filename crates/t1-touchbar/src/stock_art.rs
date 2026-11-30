@@ -41,6 +41,14 @@ pub(crate) enum Symbol {
     Camera,
     CameraOff,
     Clipboard,
+    Heart,
+    HeartOutline,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Queue,
+    Radio,
+    More,
 }
 
 /// Horizontal placement of a text run inside its bounds.
@@ -323,6 +331,14 @@ pub(crate) fn draw_symbol(
         Symbol::Camera => stock_icons::CAMERA,
         Symbol::CameraOff => stock_icons::CAMERA_OFF,
         Symbol::Clipboard => stock_icons::CLIPBOARD,
+        Symbol::Heart => stock_icons::HEART,
+        Symbol::HeartOutline => stock_icons::HEART_OUTLINE,
+        Symbol::Shuffle => stock_icons::SHUFFLE,
+        Symbol::Repeat => stock_icons::REPEAT,
+        Symbol::RepeatOne => stock_icons::REPEAT_ONE,
+        Symbol::Queue => stock_icons::QUEUE,
+        Symbol::Radio => stock_icons::RADIO,
+        Symbol::More => stock_icons::MORE,
     };
     draw_label(frame, bounds, mask, color)
 }
