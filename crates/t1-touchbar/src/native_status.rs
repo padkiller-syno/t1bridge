@@ -72,6 +72,8 @@ struct SettingsCache {
     checked: bool,
     auto_brightness: Option<bool>,
     effects_bypassed: Option<bool>,
+    /// GNOME `org.gnome.desktop.interface color-scheme` (light or dark).
+    gnome_theme: Option<ColorTheme>,
 }
 
 /// Status source kept alive for the renderer's lifetime.
@@ -352,10 +354,17 @@ impl NativeStatus {
     }
 
     /// KDE colour theme from `kdeglobals` (`[KDE]` `AutomaticLookAndFeel`, `LookAndFeelPackage`),
-    /// read again only when the file was written; `None` outside KDE.
+    /// read again only when the file was written. On GNOME: `auto` while the
+    /// `t1bridge/theme-auto` marker exists (set by the desktop provider, which switches
+    /// `color-scheme` on a schedule), else `color-scheme` read with the other GNOME settings.
     fn theme(&mut self) -> Option<ColorTheme> {
         if !self.kde() {
-            return None;
+            let marker = self.dconf.parent()?.parent()?.join("t1bridge/theme-auto");
+            if marker.exists() {
+                return Some(ColorTheme::Auto);
+            }
+            self.refresh_settings();
+            return self.settings.gnome_theme;
         }
         let stamp = std::fs::metadata(&self.kdeglobals).and_then(|meta| meta.modified()).ok()?;
         if self.theme.0 != Some(stamp) {
@@ -377,6 +386,8 @@ impl NativeStatus {
         self.settings.auto_brightness =
             gsettings_flag("org.gnome.settings-daemon.plugins.power", "ambient-enabled");
         self.settings.effects_bypassed = gsettings_flag("com.github.wwmm.easyeffects", "bypass");
+        self.settings.gnome_theme = gsettings_string("org.gnome.desktop.interface", "color-scheme")
+            .map(|scheme| theme_from_color_scheme(&scheme));
     }
 }
 
@@ -445,6 +456,21 @@ fn track_length(value: &OwnedValue) -> Option<u64> {
         .ok()
         .and_then(|micros| u64::try_from(micros).ok())
         .or_else(|| u64::try_from(&value).ok())
+}
+
+fn gsettings_string(schema: &str, key: &str) -> Option<String> {
+    let output = Process::new("gsettings").args(["get", schema, key]).output().ok()?;
+    let value = std::str::from_utf8(&output.stdout).ok()?.trim().trim_matches('\'');
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// GNOME `color-scheme`: `prefer-dark` is dark, `default` and `prefer-light` are light.
+fn theme_from_color_scheme(scheme: &str) -> ColorTheme {
+    if scheme == "prefer-dark" {
+        ColorTheme::Dark
+    } else {
+        ColorTheme::Light
+    }
 }
 
 fn gsettings_flag(schema: &str, key: &str) -> Option<bool> {
@@ -754,6 +780,10 @@ fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
 mod tests {
     #[test]
     fn kde_theme_follows_automatic_switching_then_the_package() {
+        use super::theme_from_color_scheme as gnome;
+        assert_eq!(gnome("prefer-dark"), ColorTheme::Dark);
+        assert_eq!(gnome("default"), ColorTheme::Light);
+        assert_eq!(gnome("prefer-light"), ColorTheme::Light);
         use super::theme_from_kdeglobals as theme;
         assert_eq!(theme("[KDE]\nAutomaticLookAndFeel=true\nLookAndFeelPackage=org.kubuntudark.desktop\n"), ColorTheme::Auto);
         assert_eq!(theme("[KDE]\nLookAndFeelPackage=org.kubuntudark.desktop\n"), ColorTheme::Dark);
