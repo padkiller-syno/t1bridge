@@ -418,6 +418,9 @@ pub enum StockAction {
     Player(PlayerOp),
     /// Plays this entry (0 = next) of the Plexamp queue page.
     PlayerJump(u8),
+    /// Finger dragged on the waveform (thousandths): shown at once, the seek is
+    /// sent once, when the finger lifts.
+    PlayerScrub(u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -967,6 +970,7 @@ impl StockBar {
             .into_iter()
             .find(|item| x >= item.bounds.x && x < item.bounds.x + item.bounds.width)?;
         match item.item {
+            Item::PlayerWave => Some(StockAction::PlayerScrub(self.wave_permille(item.bounds, x))),
             Item::Lights => {
                 let half = item.bounds.width / 2;
                 let (start, capability) = if x < item.bounds.x + half {
@@ -2774,6 +2778,11 @@ mod tests {
         assert_eq!(
             player.action_at(at(wave.x + wave.width - 2), false),
             Some(StockAction::Player(PlayerOp::Seek(1_000)))
+        );
+        // a drag follows the finger (the seek is sent on release by the renderer)
+        assert_eq!(
+            player.drag_action_at(at(track.x + track.width / 4), false),
+            Some(StockAction::PlayerScrub(250))
         );
         let menu = bar.with_page(Page::PlayerMenu);
         let actions: Vec<_> = menu
