@@ -84,6 +84,9 @@ const CLIPBOARD_COPY_QUIET: Duration = Duration::from_secs(2);
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
+/// Battery re-read at most this often: on the T1 each ACPI refresh costs ~160
+/// embedded-controller interrupts (2 s sampling kept 80 interrupts/s going).
+const BATTERY_INTERVAL: Duration = Duration::from_secs(30);
 /// Keyboard level restored by the backlight toggle when none was seen yet.
 const DEFAULT_KEYBOARD_LEVEL: u8 = 50;
 
@@ -466,6 +469,8 @@ struct RendererSession {
     presented: Vec<u8>,
     registered: bool,
     dirty: bool,
+    /// Last battery reading (see [`BATTERY_INTERVAL`]).
+    battery_sampled_at: Option<Duration>,
     in_flight: Option<InFlightFrame>,
     next_frame_id: u64,
     request_ids: RequestIds,
@@ -544,6 +549,7 @@ impl RendererSession {
             registered: false,
             presented: Vec::new(),
             dirty: true,
+            battery_sampled_at: None,
             in_flight: None,
             next_frame_id: FIRST_FRAME_ID,
             request_ids,
@@ -1512,6 +1518,10 @@ impl RendererSession {
         }
         self.page_touched_at = self.now;
         self.system_sampled_at = None;
+        if page == Page::System {
+            // a fresh battery reading when the page opens
+            self.battery_sampled_at = None;
+        }
         self.dirty = true;
     }
 
@@ -1665,7 +1675,13 @@ impl RendererSession {
         }
         let sampler = self.sampler.get_or_insert_with(SystemSampler::discover);
         let before = self.system.clone();
-        sampler.sample(&mut self.system);
+        // the battery only on the system page, and at most every BATTERY_INTERVAL
+        let battery = self.stock.page() == Page::System
+            && self.battery_sampled_at.is_none_or(|at| now.saturating_sub(at) >= BATTERY_INTERVAL);
+        if battery {
+            self.battery_sampled_at = Some(now);
+        }
+        sampler.sample(&mut self.system, battery);
         self.system.now_playing = crate::native_status::now_playing();
         // while a player plays, the meter shows its cover (or thumbnail) and track;
         // it opens the Plexamp page when that player is Plexamp
