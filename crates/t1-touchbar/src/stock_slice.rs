@@ -1318,7 +1318,6 @@ impl StockBar {
             Item::Apps => StockAction::OpenPage(Page::Tools),
             Item::AppsLauncher => StockAction::ToggleApps,
             Item::Timer => StockAction::TimerToggle,
-            Item::TimerChip if self.timer_on => StockAction::OpenPage(Page::Tools),
             Item::TimerChip => StockAction::TimerToggle,
             Item::Close => StockAction::ClosePage,
             Item::Lights => StockAction::OpenPage(Page::Lights),
@@ -3142,10 +3141,10 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
-        // while the timer runs, the chip opens Tools (where it can be cancelled)
+        // the chip starts and stops the timer, running or not
         let running = bar.with_timer(true);
         let chip = items.iter().find(|item| item.item == Item::TimerChip).unwrap().bounds;
-        assert_eq!(running.action_at(at(chip.x + chip.width / 2), false), Some(StockAction::OpenPage(Page::Tools)));
+        assert_eq!(running.action_at(at(chip.x + chip.width / 2), false), Some(StockAction::TimerToggle));
         // a drag along the compact volume key sets the volume, ends included
         let audio = items.iter().find(|item| item.item == Item::AudioKey).unwrap().bounds;
         assert_eq!(bar.drag_action_at(at(audio.x), false), Some(StockAction::SetVolume(0)));
