@@ -1100,6 +1100,11 @@ impl RendererSession {
                 self.hide_notification();
                 Ok(())
             }
+            StockAction::Shortcut(number) => {
+                dispatch_desktop(provider, DesktopAction::Shortcut(number));
+                self.page_touched_at = self.now;
+                Ok(())
+            }
             StockAction::NotificationDismiss => {
                 self.hide_notification();
                 Ok(())
@@ -1813,6 +1818,14 @@ impl RendererSession {
             self.stock = stock;
             self.input.set_stock(stock);
         }
+        if page == Page::Shortcuts {
+            // the focused application's keys, read when the page opens
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
+            let config = std::env::var_os("HOME")
+                .map(|home| std::path::Path::new(&home).join(".config/t1bridge/shortcuts.conf"))
+                .unwrap_or_default();
+            self.system.shortcuts = crate::shortcuts::load(std::path::Path::new(&runtime), &config);
+        }
         self.page_touched_at = self.now;
         self.system_sampled_at = None;
         self.net_poll_at = None;
@@ -1850,7 +1863,7 @@ impl RendererSession {
             Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
             Page::Player => Some(PLAYER_PAGE_TIMEOUT),
             Page::PlayerMenu | Page::PlayerQueue => Some(CLIPBOARD_PAGE_TIMEOUT),
-            Page::Tools => Some(TOOLS_PAGE_TIMEOUT),
+            Page::Tools | Page::Shortcuts => Some(TOOLS_PAGE_TIMEOUT),
             _ => None,
         };
         if timeout.is_some_and(|timeout| {
@@ -2580,6 +2593,8 @@ struct InputInterpreter {
     /// Finger sweeping the clipboard strip: its press position and the scroll
     /// then; the strip follows it once it has moved [`CLIPBOARD_TAP_SLOP`].
     clip_swipe: Option<ClipSwipe>,
+    /// Start x of a press that may become the swipe opening the shortcuts page.
+    shortcut_swipe: Option<f64>,
     /// When the finger held on the Plexamp reading becomes a long press.
     long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
@@ -2623,6 +2638,7 @@ impl InputInterpreter {
             suppress_tap: None,
             scrub: None,
             clip_swipe: None,
+            shortcut_swipe: None,
             long_press_at: None,
             last_tap: None,
             calendar_tap: None,
@@ -2812,6 +2828,28 @@ impl InputInterpreter {
                     }
                     crate::gesture::Gesture::Hold(_) => {}
                 }
+            }
+            match gesture {
+                crate::gesture::Gesture::Press(contact) => {
+                    self.shortcut_swipe = self
+                        .stock
+                        .swipe_zone_at(contact, self.fn_pressed)
+                        .then(|| contact.x());
+                }
+                crate::gesture::Gesture::Drag { to, .. } => {
+                    if let Some(from_x) = self.shortcut_swipe
+                        && (to.x() - from_x).abs() >= self.stock.swipe_distance()
+                    {
+                        self.shortcut_swipe = None;
+                        self.pressed = None;
+                        actions.push(StockAction::OpenPage(Page::Shortcuts));
+                        continue;
+                    }
+                }
+                crate::gesture::Gesture::Release(_) | crate::gesture::Gesture::Tap(_) => {
+                    self.shortcut_swipe = None;
+                }
+                _ => {}
             }
             let dragged = match gesture {
                 crate::gesture::Gesture::DragStart(contact)
@@ -3070,6 +3108,7 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::Screenshot
         | StockAction::NotificationOpen
         | StockAction::NotificationDismiss
+        | StockAction::Shortcut(_)
         | StockAction::ToggleVpn
         | StockAction::ToggleRecording
         | StockAction::SetTimerMinutes(_)
@@ -3867,6 +3906,27 @@ mod tests {
                 .actions,
             [StockAction::Function(FunctionKey::F1)]
         );
+    }
+
+    #[test]
+    fn a_horizontal_swipe_on_the_middle_of_the_main_page_opens_the_shortcuts() {
+        // the synthetic display is 130 px wide: the middle of the main page is x 44..100
+        let mut interpreter = new_interpreter();
+        interpreter.ingest(&input(1, false, vec![contact(1, 48, 10)]), None).expect("press");
+        let mut opened = Vec::new();
+        for (time, x) in [(2, 52), (3, 56), (4, 60), (5, 64)] {
+            opened.extend(interpreter.ingest(&input(time, false, vec![contact(1, x, 10)]), None).expect("drag").actions);
+        }
+        interpreter.ingest(&input(6, false, Vec::new()), None).expect("release");
+        assert_eq!(opened, [StockAction::OpenPage(Page::Shortcuts)]);
+        // a short wobble, or a swipe starting on the left keys, opens nothing
+        interpreter.ingest(&input(7, false, vec![contact(1, 48, 10)]), None).expect("press");
+        let wobble = interpreter.ingest(&input(8, false, vec![contact(1, 51, 10)]), None).expect("wobble");
+        assert!(!wobble.actions.contains(&StockAction::OpenPage(Page::Shortcuts)));
+        interpreter.ingest(&input(9, false, Vec::new()), None).expect("release");
+        interpreter.ingest(&input(10, false, vec![contact(1, 18, 10)]), None).expect("press");
+        let left = interpreter.ingest(&input(11, false, vec![contact(1, 40, 10)]), None).expect("drag");
+        assert!(!left.actions.contains(&StockAction::OpenPage(Page::Shortcuts)));
     }
 
     #[test]

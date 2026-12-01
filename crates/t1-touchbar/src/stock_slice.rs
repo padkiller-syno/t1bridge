@@ -564,6 +564,8 @@ pub enum Page {
     Resources,
     /// Wifi, IP address and VPN switch (a touch on the network key of the system page).
     Network,
+    /// Shortcuts of the focused application (a horizontal swipe on the main page).
+    Shortcuts,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -590,6 +592,8 @@ pub enum StockAction {
     ClosePage,
     /// The banner: opens the application that sent the notification.
     NotificationOpen,
+    /// A key of the shortcuts page (1 to 5).
+    Shortcut(u8),
     /// The banner's cross: hides it.
     NotificationDismiss,
     /// Absolute levels in percent, from a slider position.
@@ -745,6 +749,8 @@ enum Item {
     PlayerRadio,
     /// Plexamp queue entry (0 = next track).
     QueueEntry(u8),
+    /// Shortcuts page key (0 to 4).
+    Shortcut(u8),
 }
 
 /// Native position of an element; consecutive elements sharing `group` are
@@ -780,6 +786,11 @@ const MAIN_PAGE: [Slot; 6] = [
 /// Forecast plate: the span of the three media keys.
 /// Notification banner: from the media keys to the right edge, cross at its end.
 const BANNER_X: u32 = 730;
+/// Where a horizontal swipe opens the shortcuts page: media keys up to the volume key.
+/// A horizontal drag of this many native pixels opens the shortcuts.
+const SWIPE_DISTANCE: u32 = 140;
+const SWIPE_ZONE_X: u32 = 730;
+const SWIPE_ZONE_END: u32 = 1_900;
 const BANNER_WIDTH: u32 = NATIVE_WIDTH - BANNER_X;
 const BANNER_CROSS: u32 = 110;
 const FORECAST_X: u32 = 730;
@@ -935,6 +946,15 @@ const RESOURCES_PAGE: [Slot; 4] = [
     slot(Item::Memory, 854, 360, 2),
     slot(Item::Gpu, 1_230, 480, 3),
     slot(Item::Vram, 1_726, 444, 4),
+];
+/// Five shortcuts of the focused application, labels from `SystemInfo.shortcuts`.
+const SHORTCUTS_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::Shortcut(0), 278, 365, 1),
+    slot(Item::Shortcut(1), 659, 365, 2),
+    slot(Item::Shortcut(2), 1_040, 365, 3),
+    slot(Item::Shortcut(3), 1_421, 365, 4),
+    slot(Item::Shortcut(4), 1_802, 368, 5),
 ];
 /// Wifi, IP address and VPN switch.
 const NETWORK_PAGE: [Slot; 4] = [
@@ -1319,6 +1339,26 @@ impl StockBar {
         self.item_action(item, x)
     }
 
+    /// Horizontal distance of the swipe, in display pixels.
+    #[must_use]
+    pub fn swipe_distance(self) -> f64 {
+        f64::from(self.scaled_x(SWIPE_DISTANCE).max(1))
+    }
+
+    /// Whether a press here may start the swipe that opens the shortcuts page: the
+    /// middle of the main page (media keys and meter), where nothing follows a finger.
+    #[must_use]
+    pub fn swipe_zone_at(self, contact: DisplayContact, fn_held: bool) -> bool {
+        let x = contact.x();
+        self.page == Page::Main
+            && !fn_held
+            && !self.apps_open()
+            && !self.banner_shown()
+            && x >= f64::from(self.scaled_x(SWIPE_ZONE_X))
+            && x < f64::from(self.scaled_x(SWIPE_ZONE_END))
+            && self.drag_action_at(contact, false).is_none()
+    }
+
     /// Slider value under a dragging contact, for the controls that follow the
     /// finger (sliders, and the volume key of the main page).
     #[must_use]
@@ -1428,6 +1468,7 @@ impl StockBar {
             Item::PlayerQueueKey => StockAction::OpenPage(Page::PlayerQueue),
             Item::PlayerRadio => StockAction::Player(PlayerOp::Radio),
             Item::QueueEntry(index) => StockAction::PlayerJump(index),
+            Item::Shortcut(index) => StockAction::Shortcut(index + 1),
             Item::CpuGraph if self.page == Page::System => StockAction::OpenPage(Page::Resources),
             Item::CpuGraph if self.page == Page::Resources => StockAction::ClosePage,
             Item::Network => StockAction::OpenPage(Page::Network),
@@ -1874,6 +1915,11 @@ impl StockBar {
             Item::PlayerRadio => {
                 let color = if system.player.server { LABEL } else { DIM_LABEL };
                 self.draw_icon_and_label(frame, bounds, Symbol::Radio, "Radio de l’artiste", color)?;
+            }
+            Item::Shortcut(index) => {
+                if let Some(label) = system.shortcuts.get(usize::from(index)) {
+                    stock_art::draw_text(frame, bounds, label, LABEL, Align::Center)?;
+                }
             }
             Item::QueueEntry(index) => match system.player.queue.get(usize::from(index)) {
                 Some(entry) => self.draw_cover_and_lines(
@@ -2954,6 +3000,7 @@ impl StockBar {
             Page::PlayerMenu => &PLAYER_MENU_PAGE,
             Page::PlayerQueue => &PLAYER_QUEUE_PAGE,
             Page::Tools => &TOOLS_PAGE,
+            Page::Shortcuts => &SHORTCUTS_PAGE,
             Page::Resources => &RESOURCES_PAGE,
             Page::Network => &NETWORK_PAGE,
         };
@@ -3026,7 +3073,8 @@ impl StockBar {
             | Item::PlayerRepeat
             | Item::PlayerQueueKey
             | Item::PlayerRadio
-            | Item::QueueEntry(_) => true,
+            | Item::QueueEntry(_)
+            | Item::Shortcut(_) => true,
         }
     }
 
@@ -3295,6 +3343,7 @@ mod tests {
             Page::System,
             Page::Call,
             Page::Tools,
+            Page::Shortcuts,
             Page::Resources,
             Page::Network,
         ] {
@@ -3552,6 +3601,25 @@ mod tests {
     }
 
     #[test]
+    fn the_shortcuts_page_has_five_keys_and_a_close() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Shortcuts);
+        let items = bar.page_items();
+        assert_eq!(items[0].item, Item::Close);
+        for (index, item) in items[1..].iter().enumerate() {
+            let at_centre = at(item.bounds.x + item.bounds.width / 2);
+            let number = u8::try_from(index + 1).unwrap();
+            assert_eq!(bar.action_at(at_centre, false), Some(StockAction::Shortcut(number)));
+        }
+        // the zone of the swipe: media keys and meter, not the left keys, not the volume
+        let main = bar.with_page(Page::Main);
+        assert!(main.swipe_zone_at(at(900), false));
+        assert!(!main.swipe_zone_at(at(300), false));
+        assert!(!main.swipe_zone_at(at(2_000), false));
+        assert!(!main.with_banner(true).swipe_zone_at(at(900), false));
+        assert!(!bar.swipe_zone_at(at(900), false));
+    }
+
+    #[test]
     fn the_banner_covers_the_right_of_the_main_page_only() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         let plain = bar.with_page(Page::Main);
@@ -3795,6 +3863,7 @@ mod tests {
         for (name, page, open, levels) in [
             ("main-minuteur", Page::Main, 0, timer_running),
             ("main-notification", Page::Main, 0, timer_idle),
+            ("raccourcis", Page::Shortcuts, 0, timer_idle),
             ("outils", Page::Tools, 0, timer_idle),
             ("outils-enregistrement", Page::Tools, 0, StockLevels { recording_seconds: Some(135), ..timer_idle }),
             
@@ -3821,6 +3890,11 @@ mod tests {
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             let mut system = system.clone();
+            if name == "raccourcis" {
+                system.shortcuts = ["Nouvel onglet", "Fermer l'onglet", "Rouvrir l'onglet", "Recharger", "Précédent"]
+                    .map(str::to_owned)
+                    .to_vec();
+            }
             system.banner = (name == "main-notification")
                 .then(|| "Calendrier · Réunion d'équipe — Dans 5 minutes, salle Alpha".to_owned());
             bar.with_page(page)

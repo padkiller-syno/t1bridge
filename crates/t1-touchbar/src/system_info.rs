@@ -70,6 +70,8 @@ pub struct SystemInfo {
     pub vram_mib: Option<(u32, u32)>,
     /// Network throughput of the physical interfaces in bytes per second (received, sent).
     pub network_bytes_per_second: Option<(u64, u64)>,
+    /// Labels of the shortcuts page (focused application's first), filled when it opens.
+    pub shortcuts: Vec<String>,
     /// Text of the notification banner while one shows, filled by the renderer.
     pub banner: Option<String>,
     /// The last `HISTORY` throughput readings (received, sent), oldest first.

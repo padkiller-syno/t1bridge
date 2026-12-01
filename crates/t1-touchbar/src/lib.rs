@@ -17,4 +17,5 @@ pub mod stock_slice;
 pub mod system_info;
 pub mod native_status;
 pub mod notification;
+pub mod shortcuts;
 pub mod touch_id_overlay;

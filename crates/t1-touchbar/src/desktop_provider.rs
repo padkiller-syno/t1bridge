@@ -199,6 +199,8 @@ pub enum DesktopAction {
     PlayerState,
     /// Reads wifi, IP and VPN (`net-state`); the result is published for [`take_net_info`].
     NetState,
+    /// Sends the N-th shortcut (1 to 5) of the focused application (`shortcut N`, `t1-shortcuts run`).
+    Shortcut(u8),
     /// Opens the application that sent the notification on the banner (`open-notification`, detached).
     OpenNotification,
     /// Brings the WireGuard connection up, or down when it is up (`toggle-vpn`, detached).
@@ -659,6 +661,10 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         }
         ProviderOperation::Desktop(DesktopAction::NetState) => {
             arguments.push(OsString::from("net-state"));
+        }
+        ProviderOperation::Desktop(DesktopAction::Shortcut(number)) => {
+            arguments.push(OsString::from("shortcut"));
+            arguments.push(OsString::from(number.to_string()));
         }
         ProviderOperation::Desktop(DesktopAction::OpenNotification) => {
             arguments.push(OsString::from("open-notification"));
