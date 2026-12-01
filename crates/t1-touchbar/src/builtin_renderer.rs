@@ -28,9 +28,8 @@ use crate::overlay_state::{OverlayState, OverlayWatcher};
 use crate::player::PlayerOp;
 use crate::stock_art::AppIcon;
 use crate::stock_slice::{
-    CLIPBOARD_SLOTS,
     AUDIO_OPEN,
-    AudioOutput, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
+    AudioOutput, clipboard_max_scroll, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
     StockLevels,
 };
 use crate::system_info::{SystemInfo, SystemSampler};
@@ -93,8 +92,8 @@ const AUDIO_ANIMATION: Duration = Duration::from_millis(180);
 /// The unfolded volume folds back once left untouched this long.
 const AUDIO_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIPBOARD_COPY_QUIET: Duration = Duration::from_secs(2);
-/// Sweep (display pixels) across the clipboard page that turns one page of entries.
-const CLIPBOARD_SWIPE: f64 = 260.0;
+/// Below this movement (display pixels) a touch on the clipboard strip is a tap.
+const CLIPBOARD_TAP_SLOP: f64 = 30.0;
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
@@ -1039,28 +1038,17 @@ impl RendererSession {
                 dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
                 Ok(())
             }
-            StockAction::CopyClipboard(slot) => {
-                let index = self.system.clipboard_offset + usize::from(slot);
-                if let (true, Ok(index)) = (index < self.system.clipboard.len(), u8::try_from(index)) {
+            StockAction::CopyClipboard(index) => {
+                if usize::from(index) < self.system.clipboard.len() {
                     dispatch_desktop(provider, DesktopAction::CopyClipboard(index));
                     self.clipboard_copied_at = Some(self.now);
                     self.set_page(Page::Main);
                 }
                 Ok(())
             }
-            StockAction::ClipboardPage(step) => {
-                let length = self.system.clipboard.len();
-                let last = length.saturating_sub(1) / CLIPBOARD_SLOTS * CLIPBOARD_SLOTS;
-                let offset = self.system.clipboard_offset;
-                let next = if step > 0 {
-                    (offset + CLIPBOARD_SLOTS).min(last)
-                } else {
-                    offset.saturating_sub(CLIPBOARD_SLOTS)
-                };
-                if next != offset {
-                    self.system.clipboard_offset = next;
-                    self.dirty = true;
-                }
+            StockAction::ClipboardScroll(scroll) => {
+                let scroll = scroll.min(clipboard_max_scroll(self.system.clipboard.len()));
+                self.set_clip_scroll(scroll);
                 self.page_touched_at = self.now;
                 Ok(())
             }
@@ -1728,7 +1716,7 @@ impl RendererSession {
         self.audio_target = 0;
         let stock = self.stock.with_page(page).with_audio_open(0);
         // the clipboard page always opens on the newest entries
-        self.system.clipboard_offset = 0;
+        let stock = stock.with_clip_scroll(0);
         if stock != self.stock {
             self.stock = stock;
             self.input.set_stock(stock);
@@ -1740,6 +1728,15 @@ impl RendererSession {
             self.battery_sampled_at = None;
         }
         self.dirty = true;
+    }
+
+    fn set_clip_scroll(&mut self, scroll: u16) {
+        let stock = self.stock.with_clip_scroll(scroll);
+        if stock != self.stock {
+            self.stock = stock;
+            self.input.set_stock(stock);
+            self.dirty = true;
+        }
     }
 
     fn set_keyboard_level(&mut self, value: u8, provider: Option<&DesktopProvider>) {
@@ -1839,7 +1836,7 @@ impl RendererSession {
             let history = crate::desktop_provider::clipboard_history();
             if history != self.system.clipboard {
                 // a new copy moves every entry: back to the newest ones
-                self.system.clipboard_offset = 0;
+                self.set_clip_scroll(0);
                 self.system.clipboard = history;
                 self.dirty = true;
             }
@@ -2391,8 +2388,9 @@ struct InputInterpreter {
     suppress_tap: Option<StockAction>,
     /// Waveform position under a dragging finger, sent as one seek on release.
     scrub: Option<u16>,
-    /// Where the finger sweeping the clipboard page last turned a page.
-    clip_swipe_x: Option<f64>,
+    /// Finger sweeping the clipboard strip: its press position and the scroll
+    /// then; the strip follows it once it has moved [`CLIPBOARD_TAP_SLOP`].
+    clip_swipe: Option<ClipSwipe>,
     /// When the finger held on the Plexamp reading becomes a long press.
     long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
@@ -2401,6 +2399,15 @@ struct InputInterpreter {
     calendar_tap: Option<Duration>,
     /// Every gesture and its outcome go to the journal (flag file [`TOUCH_DEBUG_FLAG`]).
     debug: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClipSwipe {
+    from_x: f64,
+    scroll: u16,
+    /// Entry under the press, copied on release if the finger barely moved.
+    entry: Option<StockAction>,
+    scrolling: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2426,7 +2433,7 @@ impl InputInterpreter {
             repeat: None,
             suppress_tap: None,
             scrub: None,
-            clip_swipe_x: None,
+            clip_swipe: None,
             long_press_at: None,
             last_tap: None,
             calendar_tap: None,
@@ -2561,23 +2568,60 @@ impl InputInterpreter {
             }
             if self.stock.page() == Page::Clipboard && !self.fn_pressed {
                 match gesture {
-                    crate::gesture::Gesture::DragStart(contact) => {
-                        self.clip_swipe_x = Some(contact.x());
-                        continue;
+                    crate::gesture::Gesture::Press(contact) => {
+                        self.clip_swipe = Some(ClipSwipe {
+                            from_x: contact.x(),
+                            scroll: self.stock.clip_scroll(),
+                            entry: self
+                                .stock
+                                .action_at(contact, false)
+                                .filter(|action| matches!(action, StockAction::CopyClipboard(_))),
+                            scrolling: false,
+                        });
+                    }
+                    crate::gesture::Gesture::DragStart(_) | crate::gesture::Gesture::Move { .. } => {
+                        if self.clip_swipe.is_some() {
+                            continue;
+                        }
                     }
                     crate::gesture::Gesture::Drag { to, .. } => {
-                        if let Some(anchor) = self.clip_swipe_x {
-                            let moved = to.x() - anchor;
-                            if moved.abs() >= CLIPBOARD_SWIPE {
-                                // finger to the left = the list moves on to older entries
-                                actions.push(StockAction::ClipboardPage(if moved < 0.0 { 1 } else { -1 }));
-                                self.clip_swipe_x = Some(to.x());
+                        if let Some(swipe) = self.clip_swipe.as_mut() {
+                            let moved = swipe.from_x - to.x();
+                            if moved.abs() >= CLIPBOARD_TAP_SLOP {
+                                swipe.scrolling = true;
                             }
+                            if swipe.scrolling {
+                                // no key lights up under a scrolling finger
+                                self.pressed = None;
+                                // finger to the left = the strip moves on to older entries
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let scroll = (f64::from(swipe.scroll) + moved).clamp(0.0, f64::from(u16::MAX)) as u16;
+                                actions.retain(|queued| !matches!(queued, StockAction::ClipboardScroll(_)));
+                                actions.push(StockAction::ClipboardScroll(scroll));
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                    crate::gesture::Gesture::Release(_) => self.clip_swipe_x = None,
-                    _ => {}
+                    crate::gesture::Gesture::Release(_) => {
+                        if let Some(swipe) = self.clip_swipe.take()
+                            && !swipe.scrolling
+                            && let Some(entry) = swipe.entry
+                        {
+                            // a short wobble is still a tap: the entry is copied
+                            if self.debug {
+                                eprintln!("t1-touch:   -> {entry:?} (tape avec léger glissé)");
+                            }
+                            actions.push(entry);
+                            self.clip_swipe = Some(ClipSwipe { scrolling: true, ..swipe });
+                        }
+                    }
+                    crate::gesture::Gesture::Tap(_) => {
+                        // handled at the release above (the tap would copy twice)
+                        if self.clip_swipe.take().is_some() {
+                            continue;
+                        }
+                    }
+                    crate::gesture::Gesture::Hold(_) => {}
                 }
             }
             let dragged = match gesture {
@@ -2828,7 +2872,7 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleFullCharge
         | StockAction::SetTheme(_)
         | StockAction::CopyClipboard(_)
-        | StockAction::ClipboardPage(_)
+        | StockAction::ClipboardScroll(_)
         | StockAction::ExpandAudio
         | StockAction::TogglePower
         | StockAction::Player(_)
@@ -3714,15 +3758,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_on_the_clipboard_page_turns_pages_without_copying() {
+    fn the_clipboard_strip_follows_the_finger_and_a_wobbly_tap_still_copies() {
         let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
         let stock = StockBar::new(2_170, 60, StockCapabilities::default())
             .unwrap()
-            .with_page(Page::Clipboard);
+            .with_page(Page::Clipboard)
+            .with_clip_scroll(100);
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
         let mut actions = Vec::new();
-        // to the left over two page widths: two pages older, no copy
-        for (time, x) in [(1, 1_600), (20_000_000, 1_400), (40_000_000, 1_250), (60_000_000, 950)] {
+        for (time, x) in [(1, 1_600), (20_000_000, 1_500), (40_000_000, 1_350)] {
             actions.extend(
                 interpreter
                     .ingest(&input(time, false, vec![contact(1, x, 30)]), None)
@@ -3730,20 +3774,30 @@ mod tests {
                     .actions,
             );
         }
-        actions.extend(interpreter.ingest(&input(80_000_000, false, Vec::new()), None).expect("release").actions);
-        assert_eq!(actions, [StockAction::ClipboardPage(1), StockAction::ClipboardPage(1)]);
-        assert!(interpreter.clip_swipe_x.is_none());
-        // back to the right: newer entries
+        actions.extend(interpreter.ingest(&input(60_000_000, false, Vec::new()), None).expect("release").actions);
+        // the scroll follows the finger, 250 px to the left from 100; nothing is copied
+        assert_eq!(actions.last(), Some(&StockAction::ClipboardScroll(350)));
+        assert!(actions.iter().all(|action| matches!(action, StockAction::ClipboardScroll(_))));
+        assert!(interpreter.clip_swipe.is_none());
+        // a tap that slides 20 px (past the gesture threshold) still copies its entry
+        let stock = stock.with_clip_scroll(0);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
         let mut actions = Vec::new();
-        for (time, x) in [(100_000_000, 800), (120_000_000, 1_100)] {
+        for (time, x) in [(100_000_000, 500), (120_000_000, 520)] {
             actions.extend(
                 interpreter
                     .ingest(&input(time, false, vec![contact(1, x, 30)]), None)
-                    .expect("sweep back")
+                    .expect("wobble")
                     .actions,
             );
         }
-        assert_eq!(actions, [StockAction::ClipboardPage(-1)]);
+        actions.extend(interpreter.ingest(&input(140_000_000, false, Vec::new()), None).expect("release").actions);
+        assert_eq!(actions, [StockAction::CopyClipboard(0)]);
+        // a clean tap copies once
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        interpreter.ingest(&input(200_000_000, false, vec![contact(1, 800, 30)]), None).expect("press");
+        let release = interpreter.ingest(&input(260_000_000, false, Vec::new()), None).expect("release");
+        assert_eq!(release.actions, [StockAction::CopyClipboard(1)]);
     }
 
     #[test]
