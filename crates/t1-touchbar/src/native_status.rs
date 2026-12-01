@@ -165,6 +165,7 @@ impl NativeStatus {
                 .flatten(),
             call: audio.call,
             camera_live: self.camera_live(),
+            recording_seconds: self.recording_seconds(),
             camera_blocked: self
                 .runtime
                 .as_ref()
@@ -217,6 +218,20 @@ impl NativeStatus {
             return state.trim() == "camera";
         }
         read_number(std::path::Path::new("/sys/module/uvcvideo/refcnt")).is_some_and(|count| count > 0)
+    }
+
+    /// `t1-record` writes `<pid> <start, epoch seconds>` in `t1-record` while it
+    /// records, and removes it at the end; a dead pid means a crashed recorder.
+    fn recording_seconds(&self) -> Option<u32> {
+        let text = std::fs::read_to_string(self.runtime.as_ref()?.join("t1-record")).ok()?;
+        let mut fields = text.split_whitespace();
+        let pid: u32 = fields.next()?.parse().ok()?;
+        let start: u64 = fields.next()?.parse().ok()?;
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return None;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        Some(u32::try_from(now.saturating_sub(start)).unwrap_or(u32::MAX))
     }
 
     /// GNOME idle monitor (keyboard, pointer, keys sent by the bar): inactivity as a

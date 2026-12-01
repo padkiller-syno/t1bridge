@@ -419,6 +419,8 @@ pub struct StockLevels {
     pub timer_minutes: u8,
     /// The timer has just ended: its key blinks.
     pub timer_ringing: bool,
+    /// Screen recording in progress: seconds since it started.
+    pub recording_seconds: Option<u32>,
 }
 
 /// Application recognised from the stream recording the microphone.
@@ -617,8 +619,12 @@ pub enum StockAction {
     PlayerScrub(u16),
     /// Starts the timer, or cancels the one running.
     TimerToggle,
-    /// Duration of the next timer, in minutes (drag on the timer key).
+    /// Duration of the next timer, in minutes (drag on the timer chip).
     SetTimerMinutes(u8),
+    /// Screenshot of the whole screen (tools page).
+    Screenshot,
+    /// Starts or stops the screen recording (tools page).
+    ToggleRecording,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -662,10 +668,13 @@ enum Item {
     ClipboardKey,
     /// Tools page key opening the application launcher.
     AppsLauncher,
-    /// Main-page chip with the time left; a tap opens the tools page.
+    /// Main-page timer chip: the duration (a drag sets it, in steps of 5 minutes) or the time
+    /// left; a tap starts or cancels the timer.
     TimerChip,
-    /// Tools page timer: a tap starts or cancels it, a drag sets the duration.
-    Timer,
+    /// Tools page: screenshot of the whole screen.
+    Screenshot,
+    /// Tools page: starts or stops the screen recording, shows its duration.
+    Record,
     /// One key for both lights: a tap opens the lights page, a drag on the
     /// left (display) or right (keyboard) half sets that level.
     Lights,
@@ -919,12 +928,13 @@ const CALL_PAGE: [Slot; 6] = [
     slot(Item::VolumePill, 1_706, 464, 3),
 ];
 
-/// Clipboard, launcher and timer.
-const TOOLS_PAGE: [Slot; 4] = [
+/// Clipboard, launcher, screenshot and screen recording.
+const TOOLS_PAGE: [Slot; 5] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::ClipboardKey, 278, 280, 1),
     slot(Item::AppsLauncher, 574, 280, 2),
-    slot(Item::Timer, 870, 1_300, 3),
+    slot(Item::Screenshot, 870, 520, 3),
+    slot(Item::Record, 1_390, 780, 4),
 ];
 
 /// Width kept for the icon at the left of sliders, the meter and labelled keys.
@@ -1275,9 +1285,9 @@ impl StockBar {
             .find(|item| x >= item.bounds.x && x < item.bounds.x + item.bounds.width)?;
         match item.item {
             Item::PlayerWave => Some(StockAction::PlayerScrub(self.wave_permille(item.bounds, x))),
-            // 5 to 90 minutes along the key
-            Item::Timer => Some(StockAction::SetTimerMinutes(
-                5 + u8::try_from(u32::from(self.drag_value(item.bounds.x, item.bounds.width, x)) * 85 / 100).unwrap_or(85),
+            // 5 to 90 minutes along the chip, in steps of 5
+            Item::TimerChip => Some(StockAction::SetTimerMinutes(
+                5 * (1 + u8::try_from(u32::from(self.drag_value(item.bounds.x, item.bounds.width, x)) * 17 / 100).unwrap_or(17)),
             )),
             Item::Lights => {
                 let half = item.bounds.width / 2;
@@ -1317,8 +1327,9 @@ impl StockBar {
         Some(match item.item {
             Item::Apps => StockAction::OpenPage(Page::Tools),
             Item::AppsLauncher => StockAction::ToggleApps,
-            Item::Timer => StockAction::TimerToggle,
             Item::TimerChip => StockAction::TimerToggle,
+            Item::Screenshot => StockAction::Screenshot,
+            Item::Record => StockAction::ToggleRecording,
             Item::Close => StockAction::ClosePage,
             Item::Lights => StockAction::OpenPage(Page::Lights),
             Item::MediaPrevious => StockAction::MediaPrevious,
@@ -1648,16 +1659,24 @@ impl StockBar {
         };
         match item.item {
             Item::Apps | Item::AppsLauncher => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
-            Item::Timer | Item::TimerChip => {
+            Item::TimerChip => {
                 let (text, color) = match levels.timer_remaining {
                     Some(left) => (format!("{}:{:02}", left / 60, left % 60), PROGRESS_FILL),
-                    None if levels.timer_ringing && item.item == Item::Timer => ("Terminé".to_owned(), MUTED_LABEL),
                     None if levels.timer_ringing => ("0:00".to_owned(), MUTED_LABEL),
-                    None if item.item == Item::TimerChip => (format!("{} min", levels.timer_minutes), LABEL),
-                    None => (format!("Minuteur · {} min", levels.timer_minutes), LABEL),
+                    None => (format!("{} min", levels.timer_minutes), LABEL),
                 };
                 self.draw_icon_and_label(frame, bounds, Symbol::Timer, &text, color)?;
             }
+            Item::Screenshot => {
+                self.draw_icon_and_label(frame, bounds, Symbol::Screenshot, "Capture d'écran", LABEL)?;
+            }
+            Item::Record => match levels.recording_seconds {
+                Some(seconds) => {
+                    let text = format!("Arrêter · {}:{:02}", seconds / 60, seconds % 60);
+                    self.draw_icon_and_label(frame, bounds, Symbol::Record, &text, MUTED_LABEL)?;
+                }
+                None => self.draw_icon_and_label(frame, bounds, Symbol::Record, "Enregistrer l'écran", LABEL)?,
+            },
             Item::ClipboardKey => stock_art::draw_symbol(frame, bounds, Symbol::Clipboard, LABEL)?,
             Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
             Item::Lights => {
@@ -2793,7 +2812,7 @@ impl StockBar {
             | Item::Mic
             | Item::Effects
             | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
-            Item::Apps | Item::ClipboardKey | Item::Timer | Item::TimerChip => true,
+            Item::Apps | Item::ClipboardKey | Item::TimerChip | Item::Screenshot | Item::Record => true,
             Item::AppsLauncher => self.app_count > 0,
             Item::Close
             | Item::SystemMeter
@@ -3105,7 +3124,8 @@ mod tests {
             (Item::Close, Some(StockAction::ClosePage)),
             (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::AppsLauncher, Some(StockAction::ToggleApps)),
-            (Item::Timer, Some(StockAction::TimerToggle)),
+            (Item::Screenshot, Some(StockAction::Screenshot)),
+            (Item::Record, Some(StockAction::ToggleRecording)),
         ];
         let items = bar.page_items();
         assert_eq!(items.len(), expected.len());
@@ -3113,11 +3133,6 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
-        let timer = items[3];
-        assert_eq!(
-            bar.drag_action_at(at(timer.bounds.x), false),
-            Some(StockAction::SetTimerMinutes(5))
-        );
     }
 
     #[test]
@@ -3141,6 +3156,11 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
+        // a drag along the chip sets the minutes, in steps of 5
+        let main = bar.page_items();
+        let chip = main.iter().find(|item| item.item == Item::TimerChip).unwrap().bounds;
+        assert_eq!(bar.drag_action_at(at(chip.x), false), Some(StockAction::SetTimerMinutes(5)));
+        assert_eq!(bar.drag_action_at(at(chip.x + chip.width - 1), false), Some(StockAction::SetTimerMinutes(90)));
         // the chip starts and stops the timer, running or not
         let running = bar.with_timer(true);
         let chip = items.iter().find(|item| item.item == Item::TimerChip).unwrap().bounds;
@@ -3522,7 +3542,8 @@ mod tests {
         for (name, page, open, levels) in [
             ("main-minuteur", Page::Main, 0, timer_running),
             ("outils", Page::Tools, 0, timer_idle),
-            ("outils-minuteur", Page::Tools, 0, timer_running),
+            ("outils-enregistrement", Page::Tools, 0, StockLevels { recording_seconds: Some(135), ..timer_idle }),
+            
             ("main", Page::Main, 0, levels),
             ("main-lecture", Page::Main, 0, headset),
             ("main-deploiement", Page::Main, 600, headset),

@@ -1060,6 +1060,14 @@ impl RendererSession {
                 }
                 Ok(())
             }
+            StockAction::Screenshot => {
+                dispatch_desktop(provider, DesktopAction::Screenshot);
+                Ok(())
+            }
+            StockAction::ToggleRecording => {
+                dispatch_desktop(provider, DesktopAction::ToggleRecording);
+                Ok(())
+            }
             StockAction::TimerToggle => {
                 if self.timer_ends_at.is_some() || self.timer_ring_until.is_some() {
                     self.timer_ends_at = None;
@@ -1900,9 +1908,6 @@ impl RendererSession {
             self.timer_ends_at = None;
             self.timer_ring_until = Some(now + TIMER_RING);
             self.touched_at = Some(now);
-            if self.stock.page() == Page::Main {
-                self.set_page(Page::Tools);
-            }
         }
         if self.timer_ring_until.is_some_and(|until| now >= until) {
             self.timer_ring_until = None;
@@ -2144,6 +2149,7 @@ impl RendererSession {
             timer_remaining: None,
             timer_minutes: 0,
             timer_ringing: false,
+            recording_seconds: state.recording_seconds,
             camera_live: state.camera_live,
             camera_blocked: state.camera_blocked,
             power_profile: state.power_profile,
@@ -2963,6 +2969,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::Player(_)
         | StockAction::PlayerJump(_)
         | StockAction::TimerToggle
+        | StockAction::Screenshot
+        | StockAction::ToggleRecording
         | StockAction::SetTimerMinutes(_)
         | StockAction::PlayerScrub(_) => return None,
     })

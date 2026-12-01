@@ -99,6 +99,8 @@ pub struct DesktopState {
     pub camera_blocked: bool,
     /// No way to cut the camera (no `facetime-auto`, T2): the key is only an indicator.
     pub no_camera_switch: bool,
+    /// Screen recording in progress: seconds since it started (`t1-record`).
+    pub recording_seconds: Option<u32>,
     /// Active `power-profiles-daemon` profile (`prof=power-saver|balanced|performance`).
     pub power_profile: Option<crate::stock_slice::PowerProfile>,
     /// Battery charge limit lifted (`Some(true)` = charges to 100 %); `None` when the
@@ -177,6 +179,10 @@ pub enum DesktopAction {
     ToggleNightLight,
     /// Camera cut on purpose (black frames, real camera off), or back.
     ToggleCamera,
+    /// Screenshot of the whole screen, saved in the pictures folder (`t1-screenshot`).
+    Screenshot,
+    /// Starts or stops the screen recording (`t1-record`).
+    ToggleRecording,
     SetPowerProfile(crate::stock_slice::PowerProfile),
     /// Charge to 100 % this time, or back to the 80 % limit.
     ToggleFullCharge,
@@ -598,6 +604,12 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         ProviderOperation::Desktop(DesktopAction::ToggleCamera) => {
             arguments.push(OsString::from("toggle-camera"));
         }
+        ProviderOperation::Desktop(DesktopAction::Screenshot) => {
+            arguments.push(OsString::from("screenshot"));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleRecording) => {
+            arguments.push(OsString::from("toggle-recording"));
+        }
         ProviderOperation::Desktop(DesktopAction::SetPowerProfile(profile)) => {
             arguments.push(OsString::from("set-power-profile"));
             arguments.push(OsString::from(profile.name()));
@@ -940,6 +952,7 @@ mod tests {
                 camera_live: false,
                 camera_blocked: false,
                 no_camera_switch: false,
+                recording_seconds: None,
                 power_profile: None,
                 full_charge: None,
                 theme: Some(crate::stock_slice::ColorTheme::Dark),
