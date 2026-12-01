@@ -79,6 +79,10 @@ const TOOLS_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 /// The system monitor stays longer: it is read, not operated.
 const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wifi, IP and VPN are re-read this often while a system page is open.
+const NET_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// A VPN switch takes a moment: the next read waits for it.
+const VPN_SWITCH_SETTLE: Duration = Duration::from_secs(3);
 /// The launcher page goes back to the main page when no application was picked.
 const APPS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Clipboard page opened by a text selection (or by hand) closes after this.
@@ -462,6 +466,8 @@ struct RendererSession {
     clipboard_copied_at: Option<Duration>,
     /// Next Plexamp poll (`None` = now) and the moment the shown state arrived.
     player_poll_at: Option<Duration>,
+    /// Next `net-state` read while a system page is open.
+    net_poll_at: Option<Duration>,
     player_received_at: Duration,
     call_shown_seconds: u32,
     /// Main-page volume: animation start value, target and start time, last touch.
@@ -563,6 +569,7 @@ impl RendererSession {
             clipboard_refresh: false,
             clipboard_copied_at: None,
             player_poll_at: None,
+            net_poll_at: None,
             player_received_at: Duration::ZERO,
             call_shown_seconds: 0,
             audio_from: 0,
@@ -981,6 +988,7 @@ impl RendererSession {
                 }
                 let back = match self.stock.page() {
                     Page::PlayerMenu | Page::PlayerQueue => Page::Player,
+                    Page::Resources | Page::Network => Page::System,
                     _ => Page::Main,
                 };
                 self.set_page(back);
@@ -1057,6 +1065,16 @@ impl RendererSession {
                     dispatch_desktop(provider, DesktopAction::CopyClipboard(index));
                     self.clipboard_copied_at = Some(self.now);
                     self.set_page(Page::Main);
+                }
+                Ok(())
+            }
+            StockAction::ToggleVpn => {
+                if !self.system.net.vpn_name.is_empty() {
+                    // shown at once; the reads that follow confirm it
+                    self.system.net.vpn_active = !self.system.net.vpn_active;
+                    self.dirty = true;
+                    dispatch_desktop(provider, DesktopAction::ToggleVpn);
+                    self.net_poll_at = Some(self.now + VPN_SWITCH_SETTLE);
                 }
                 Ok(())
             }
@@ -1412,6 +1430,7 @@ impl RendererSession {
         self.advance_call(now);
         self.advance_clipboard(provider);
         self.advance_player(now, provider);
+        self.advance_net(now, provider);
         self.advance_system(now);
         self.advance_weather_animation(now);
         if !self.display_off && self.input.take_long_press(now) {
@@ -1773,6 +1792,7 @@ impl RendererSession {
         }
         self.page_touched_at = self.now;
         self.system_sampled_at = None;
+        self.net_poll_at = None;
         if page == Page::System {
             // a fresh battery reading when the page opens
             self.battery_sampled_at = None;
@@ -1803,7 +1823,7 @@ impl RendererSession {
     fn advance_page(&mut self, now: Duration) {
         let timeout = match self.stock.page() {
             Page::Volume | Page::Lights => Some(PAGE_TIMEOUT),
-            Page::System => Some(SYSTEM_PAGE_TIMEOUT),
+            Page::System | Page::Resources | Page::Network => Some(SYSTEM_PAGE_TIMEOUT),
             Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
             Page::Player => Some(PLAYER_PAGE_TIMEOUT),
             Page::PlayerMenu | Page::PlayerQueue => Some(CLIPBOARD_PAGE_TIMEOUT),
@@ -1926,6 +1946,23 @@ impl RendererSession {
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
             self.input.set_stock(stock);
+        }
+    }
+
+    /// Reads wifi, IP and VPN while a system page is open (they feed the network key and page).
+    fn advance_net(&mut self, now: Duration, provider: Option<&DesktopProvider>) {
+        if !matches!(self.stock.page(), Page::System | Page::Network) || self.display_off || self.input.fn_pressed() {
+            return;
+        }
+        if self.net_poll_at.is_none_or(|at| now >= at) {
+            dispatch_desktop(provider, DesktopAction::NetState);
+            self.net_poll_at = Some(now + NET_POLL_INTERVAL);
+        }
+        if let Some(info) = crate::desktop_provider::take_net_info() {
+            if info != self.system.net {
+                self.system.net = info;
+                self.dirty = true;
+            }
         }
     }
 
@@ -2970,6 +3007,7 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::PlayerJump(_)
         | StockAction::TimerToggle
         | StockAction::Screenshot
+        | StockAction::ToggleVpn
         | StockAction::ToggleRecording
         | StockAction::SetTimerMinutes(_)
         | StockAction::PlayerScrub(_) => return None,
@@ -3776,7 +3814,7 @@ mod tests {
             .with_plexamp(true);
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
         // the meter starts at 1218 on the main bar
-        let held = |time| input(time, false, vec![contact(1, 1_400, 30)]);
+        let held = |time| input(time, false, vec![contact(1, 1_925, 30)]);
         interpreter.ingest(&held(1), None).expect("press");
         assert_eq!(interpreter.pressed, Some(StockAction::OpenPage(Page::Player)));
         assert!(!interpreter.take_long_press(Duration::from_millis(200)));
@@ -3799,7 +3837,7 @@ mod tests {
             .unwrap()
             .with_agenda(true);
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
-        let held = |time| input(time, false, vec![contact(1, 1_400, 30)]);
+        let held = |time| input(time, false, vec![contact(1, 1_925, 30)]);
         interpreter.ingest(&held(1), None).expect("press");
         assert_eq!(interpreter.pressed, Some(StockAction::OpenCalendar));
         assert!(!interpreter.take_long_press(Duration::from_millis(200)));

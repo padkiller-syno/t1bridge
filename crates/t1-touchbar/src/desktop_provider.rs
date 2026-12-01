@@ -30,6 +30,8 @@ pub const CLIPBOARD_ENTRIES: usize = 20;
 /// `plex-state`: Plexamp state lines (`t1-plexamp state`, at most 4 KiB).
 const PLAYER_OUTPUT_LIMIT: usize = 4_096;
 const PLAYER_DEADLINE: Duration = Duration::from_millis(2_500);
+const NET_OUTPUT_LIMIT: usize = 1_024;
+const NET_DEADLINE: Duration = Duration::from_millis(3_000);
 const CALL_DEADLINE: Duration = Duration::from_millis(500);
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const WAIT_INTERVAL: Duration = Duration::from_millis(5);
@@ -195,6 +197,10 @@ pub enum DesktopAction {
     /// Reads the Plexamp state (`plex-state`); the result is published for
     /// [`crate::player::take`].
     PlayerState,
+    /// Reads wifi, IP and VPN (`net-state`); the result is published for [`take_net_info`].
+    NetState,
+    /// Brings the WireGuard connection up, or down when it is up (`toggle-vpn`, detached).
+    ToggleVpn,
     /// Plexamp command (`plex-cmd`), detached by the provider.
     PlayerCommand(crate::player::PlayerOp),
 }
@@ -360,6 +366,7 @@ const fn is_absolute(action: DesktopAction) -> bool {
             | DesktopAction::SetDisplayBrightness(_)
             | DesktopAction::SetKeyboardBacklight(_)
             | DesktopAction::PlayerState
+            | DesktopAction::NetState
     )
 }
 
@@ -425,6 +432,14 @@ fn provider_worker(
                 crate::player::publish(crate::player::parse(&output, &mut covers));
                 continue;
             }
+            if action == DesktopAction::NetState {
+                let output = run_provider_limited(path, &["v1", "net-state"], Some(NET_OUTPUT_LIMIT), NET_DEADLINE)
+                    .unwrap_or_default();
+                if let Ok(mut slot) = NET.lock() {
+                    *slot = Some(crate::system_info::parse_net_info(&output));
+                }
+                continue;
+            }
             if action == DesktopAction::ListClipboard {
                 publish_clipboard(query_clipboard(path).unwrap_or_default());
                 continue;
@@ -472,6 +487,15 @@ fn report_availability(previous: &mut Option<bool>, current: bool) {
         eprintln!("t1-touchbar: configured desktop provider is unavailable");
     }
     *previous = Some(current);
+}
+
+/// Wifi, IP and VPN read by the provider worker (`net-state`), until taken.
+static NET: Mutex<Option<crate::system_info::NetInfo>> = Mutex::new(None);
+
+/// The latest `net-state` answer, if a new one arrived since the last call.
+#[must_use]
+pub fn take_net_info() -> Option<crate::system_info::NetInfo> {
+    NET.lock().ok().and_then(|mut slot| slot.take())
 }
 
 /// Clipboard history read by the provider worker (text cannot cross in the
@@ -630,6 +654,12 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         }
         ProviderOperation::Desktop(DesktopAction::PlayerState) => {
             arguments.push(OsString::from("plex-state"));
+        }
+        ProviderOperation::Desktop(DesktopAction::NetState) => {
+            arguments.push(OsString::from("net-state"));
+        }
+        ProviderOperation::Desktop(DesktopAction::ToggleVpn) => {
+            arguments.push(OsString::from("toggle-vpn"));
         }
         ProviderOperation::Desktop(DesktopAction::PlayerCommand(op)) => {
             let (name, argument) = op.arguments();

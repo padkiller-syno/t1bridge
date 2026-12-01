@@ -558,8 +558,12 @@ pub enum Page {
     PlayerMenu,
     /// The next tracks of the Plexamp queue; a touch plays one.
     PlayerQueue,
-    /// Tools: clipboard, launcher, timer.
+    /// Tools: clipboard, launcher, screenshot, screen recording.
     Tools,
+    /// CPU, memory, GPU and VRAM on one band (a touch on the CPU meter of the system page).
+    Resources,
+    /// Wifi, IP address and VPN switch (a touch on the network key of the system page).
+    Network,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -625,6 +629,8 @@ pub enum StockAction {
     Screenshot,
     /// Starts or stops the screen recording (tools page).
     ToggleRecording,
+    /// Brings the VPN up or down (network page).
+    ToggleVpn,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -705,7 +711,14 @@ enum Item {
     Vram,
     BatteryInfo,
     Gpu,
+    /// System page key: throughput, `VPN` when connected; a touch opens the network page.
     Network,
+    /// Network page: wifi name and signal.
+    NetWifi,
+    /// Network page: IPv4 address.
+    NetIp,
+    /// Network page: the WireGuard connection; a touch switches it.
+    NetVpn,
     Profile(PowerProfile),
     FullCharge,
     Theme(ColorTheme),
@@ -902,14 +915,26 @@ const LIGHTS_PAGE: [Slot; 6] = [
 
 /// System readings; the battery, at the right end, unfolds the power profiles
 /// to its left like the main-page volume (see `system_slots`).
-const SYSTEM_PAGE: [Slot; 7] = [
+const SYSTEM_PAGE: [Slot; 4] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::CpuGraph, 278, 362, 1),
-    slot(Item::Thermal, 656, 230, 2),
-    slot(Item::Memory, 902, 210, 3),
-    slot(Item::Network, 1_128, 270, 4),
-    slot(Item::Vram, 1_414, 214, 5),
-    slot(Item::Gpu, 1_644, 280, 6),
+    slot(Item::Thermal, 656, 330, 2),
+    slot(Item::Network, 1_002, 908, 3),
+];
+/// CPU, memory, GPU and VRAM side by side.
+const RESOURCES_PAGE: [Slot; 5] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::CpuGraph, 278, 560, 1),
+    slot(Item::Memory, 854, 360, 2),
+    slot(Item::Gpu, 1_230, 480, 3),
+    slot(Item::Vram, 1_726, 444, 4),
+];
+/// Wifi, IP address and VPN switch.
+const NETWORK_PAGE: [Slot; 4] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::NetWifi, 278, 640, 1),
+    slot(Item::NetIp, 934, 420, 2),
+    slot(Item::NetVpn, 1_370, 800, 3),
 ];
 /// Compact battery reading, at the right end of the system page.
 const BATTERY_X: u32 = 1_940;
@@ -1380,13 +1405,17 @@ impl StockBar {
             Item::PlayerQueueKey => StockAction::OpenPage(Page::PlayerQueue),
             Item::PlayerRadio => StockAction::Player(PlayerOp::Radio),
             Item::QueueEntry(index) => StockAction::PlayerJump(index),
+            Item::CpuGraph if self.page == Page::System => StockAction::OpenPage(Page::Resources),
+            Item::Network => StockAction::OpenPage(Page::Network),
+            Item::NetVpn => StockAction::ToggleVpn,
             Item::CpuGraph
             | Item::Thermal
             | Item::Memory
             | Item::Vram
             | Item::BatteryInfo
             | Item::Gpu
-            | Item::Network
+            | Item::NetWifi
+            | Item::NetIp
             | Item::CallInfo => {
                 return None;
             }
@@ -1996,7 +2025,41 @@ impl StockBar {
                     || "↓ – · ↑ –".to_owned(),
                     |(received, sent)| format!("↓ {} · ↑ {}", rate_text(received), rate_text(sent)),
                 );
-                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+                if system.net.vpn_active {
+                    let tag = self.scaled_x(150).min(bounds.width);
+                    let rest = Rectangle { width: bounds.width - tag, ..bounds };
+                    let vpn = Rectangle { x: bounds.x + bounds.width - tag, width: tag, ..bounds };
+                    stock_art::draw_text(frame, rest, &text, LABEL, Align::Center)?;
+                    stock_art::draw_text(frame, vpn, "VPN", PROGRESS_FILL, Align::Center)?;
+                } else {
+                    stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+                }
+            }
+            Item::NetWifi => {
+                let net = &system.net;
+                let text = match (net.ssid.is_empty(), net.ip.is_empty(), net.signal) {
+                    (false, _, Some(signal)) => format!("{} · {signal} %", net.ssid),
+                    (false, _, None) => net.ssid.clone(),
+                    (true, false, _) => "Filaire".to_owned(),
+                    (true, true, _) => "Hors ligne".to_owned(),
+                };
+                let color = if net.ssid.is_empty() && net.ip.is_empty() { MUTED_LABEL } else { LABEL };
+                stock_art::draw_text(frame, bounds, &text, color, Align::Center)?;
+            }
+            Item::NetIp => {
+                let ip = &system.net.ip;
+                stock_art::draw_text(frame, bounds, if ip.is_empty() { "–" } else { ip }, LABEL, Align::Center)?;
+            }
+            Item::NetVpn => {
+                let net = &system.net;
+                let (text, color) = if net.vpn_name.is_empty() {
+                    ("VPN · aucun".to_owned(), DIM_LABEL)
+                } else if net.vpn_active {
+                    (format!("VPN {} · connecté", net.vpn_name), PROGRESS_FILL)
+                } else {
+                    (format!("VPN {} · coupé", net.vpn_name), LABEL)
+                };
+                stock_art::draw_text(frame, bounds, &text, color, Align::Center)?;
             }
             Item::Gpu => {
                 let text = gpu_text(system);
@@ -2773,6 +2836,8 @@ impl StockBar {
             Page::PlayerMenu => &PLAYER_MENU_PAGE,
             Page::PlayerQueue => &PLAYER_QUEUE_PAGE,
             Page::Tools => &TOOLS_PAGE,
+            Page::Resources => &RESOURCES_PAGE,
+            Page::Network => &NETWORK_PAGE,
         };
         slots
             .iter()
@@ -2824,6 +2889,9 @@ impl StockBar {
             | Item::BatteryInfo
             | Item::Gpu
             | Item::Network
+            | Item::NetWifi
+            | Item::NetIp
+            | Item::NetVpn
             | Item::Profile(_)
             | Item::FullCharge
             | Item::Theme(_)
@@ -3102,7 +3170,16 @@ mod tests {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
-        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call, Page::Tools] {
+        for page in [
+            Page::Main,
+            Page::Volume,
+            Page::Lights,
+            Page::System,
+            Page::Call,
+            Page::Tools,
+            Page::Resources,
+            Page::Network,
+        ] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
             let mut right = bar.escape_right();
@@ -3273,6 +3350,32 @@ mod tests {
     }
 
     #[test]
+    fn system_graph_and_network_key_open_the_resources_and_network_pages() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
+        let centre = |bar: StockBar, kind: Item| {
+            let item = bar.page_items().into_iter().find(|item| item.item == kind).unwrap();
+            bar.action_at(at(item.bounds.x + item.bounds.width / 2), false)
+        };
+        let system = bar.with_page(Page::System);
+        assert_eq!(centre(system, Item::CpuGraph), Some(StockAction::OpenPage(Page::Resources)));
+        assert_eq!(centre(system, Item::Network), Some(StockAction::OpenPage(Page::Network)));
+        assert_eq!(centre(system, Item::Thermal), None);
+        // the band: CPU, memory, GPU and VRAM only read, the close key goes back
+        let resources = bar.with_page(Page::Resources);
+        let kinds: Vec<Item> = resources.page_items().iter().map(|item| item.item).collect();
+        assert_eq!(kinds, [Item::Close, Item::CpuGraph, Item::Memory, Item::Gpu, Item::Vram]);
+        for kind in [Item::CpuGraph, Item::Memory, Item::Gpu, Item::Vram] {
+            assert_eq!(centre(resources, kind), None);
+        }
+        assert_eq!(centre(resources, Item::Close), Some(StockAction::ClosePage));
+        // network page: wifi and IP read, the VPN key switches
+        let network = bar.with_page(Page::Network);
+        assert_eq!(centre(network, Item::NetWifi), None);
+        assert_eq!(centre(network, Item::NetIp), None);
+        assert_eq!(centre(network, Item::NetVpn), Some(StockAction::ToggleVpn));
+    }
+
+    #[test]
     fn system_battery_unfolds_the_power_profiles_in_place() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
         let system = bar.with_page(Page::System);
@@ -3284,7 +3387,7 @@ mod tests {
         let items = system.page_items();
         assert_eq!(items.last().unwrap().item, Item::BatteryInfo);
         assert_eq!(centre(system, Item::BatteryInfo), Some(StockAction::TogglePower));
-        assert_eq!(centre(system, Item::Gpu), None);
+        assert_eq!(centre(system, Item::Thermal), None);
         assert!(items.iter().all(|item| !matches!(item.item, Item::Profile(_))));
         // unfolded: CPU graph kept, readings covered, profiles then the battery
         let open = system.with_audio_open(AUDIO_OPEN);
@@ -3361,10 +3464,10 @@ mod tests {
             lights.drag_action_at(at(items[4].bounds.x + 200), false),
             Some(StockAction::SetKeyboardBacklight(_))
         ));
-        // the system page only shows readings
+        // on the system page, the CPU meter opens the resources band and the network key the network page
         let system = bar.unwrap().with_page(Page::System);
         let graph = system.page_items()[1].bounds;
-        assert_eq!(system.action_at(at(graph.x + 50), false), None);
+        assert_eq!(system.action_at(at(graph.x + 50), false), Some(StockAction::OpenPage(Page::Resources)));
         // the launcher page needs entries
         assert_eq!(bar.unwrap().with_page(Page::Apps).page(), Page::Main);
     }
@@ -3489,6 +3592,13 @@ mod tests {
             system.cpu_history.push_back(wave);
         }
         system.temperature_c = Some(54);
+        system.net = crate::system_info::NetInfo {
+            ssid: "Freebox-A10C64-2.4".to_owned(),
+            signal: Some(74),
+            ip: "192.168.1.155".to_owned(),
+            vpn_name: "wg-wag1".to_owned(),
+            vpn_active: true,
+        };
         system.fan_rpm = Some(2_160);
         system.memory_mib = Some((5_222, 15_680));
         system.vram_mib = Some((1_434, 4_096));
@@ -3552,6 +3662,8 @@ mod tests {
             ("volume-casque", Page::Volume, 0, headset),
             ("lights", Page::Lights, 0, levels),
             ("system", Page::System, 0, levels),
+            ("ressources", Page::Resources, 0, levels),
+            ("reseau", Page::Network, 0, levels),
             ("system-modes", Page::System, AUDIO_OPEN, levels),
             ("call", Page::Call, 0, levels),
             ("historique", Page::Clipboard, 0, levels),

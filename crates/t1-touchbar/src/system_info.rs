@@ -20,6 +20,34 @@ pub struct Battery {
     pub on_battery: bool,
 }
 
+/// Connection details read on demand by the provider (`net-state`): shown on the network page.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NetInfo {
+    /// Wifi network name; empty when not on wifi.
+    pub ssid: String,
+    /// Wifi signal in percent.
+    pub signal: Option<u8>,
+    /// IPv4 address of the connected wifi or wired interface (no mask); empty when offline.
+    pub ip: String,
+    /// WireGuard connection (the active one, else the last used); empty when none is defined.
+    pub vpn_name: String,
+    pub vpn_active: bool,
+}
+
+/// One line, tab separated: `ssid  signal  ip  vpn name  vpn 0|1` (`provider net-state`).
+#[must_use]
+pub fn parse_net_info(output: &[u8]) -> NetInfo {
+    let text = String::from_utf8_lossy(output);
+    let mut fields = text.lines().next().unwrap_or("").split('\t');
+    let mut next = || fields.next().unwrap_or("").trim().to_owned();
+    let ssid = next();
+    let signal = next().parse().ok();
+    let ip = next();
+    let vpn_name = next();
+    let vpn_active = next() == "1";
+    NetInfo { ssid, signal, ip, vpn_name, vpn_active }
+}
+
 /// Latest readings; fields are `None` when the source is missing or unreadable.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SystemInfo {
@@ -46,6 +74,8 @@ pub struct SystemInfo {
     pub now_playing: Option<String>,
     /// Clipboard history, newest first (provider `clip-list`), filled by the renderer.
     pub clipboard: Vec<String>,
+    /// Wifi, IP and VPN (provider `net-state`), filled by the renderer on the system pages.
+    pub net: NetInfo,
     /// Plexamp state (provider `plex-state`), filled by the renderer on the player pages.
     pub player: crate::player::PlayerInfo,
     /// Track position shown, interpolated by the renderer between two polls (ms).
@@ -338,6 +368,28 @@ fn parse_meminfo(text: &str) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn net_info_is_read_from_one_tab_separated_line() {
+        let info = parse_net_info("Maison\t74\t192.168.1.155\twg-test\t1\n".as_bytes());
+        assert_eq!(
+            info,
+            NetInfo {
+                ssid: "Maison".to_owned(),
+                signal: Some(74),
+                ip: "192.168.1.155".to_owned(),
+                vpn_name: "wg-test".to_owned(),
+                vpn_active: true,
+            }
+        );
+        // wired, no VPN defined: empty fields stay empty
+        let wired = parse_net_info(b"\t\t10.0.0.5\t\t\n");
+        assert_eq!(wired.ssid, "");
+        assert_eq!(wired.signal, None);
+        assert_eq!(wired.ip, "10.0.0.5");
+        assert!(wired.vpn_name.is_empty() && !wired.vpn_active);
+        assert_eq!(parse_net_info(b""), NetInfo::default());
+    }
+
     use super::*;
 
     #[test]
