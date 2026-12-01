@@ -922,9 +922,8 @@ const SYSTEM_PAGE: [Slot; 4] = [
     slot(Item::Network, 1_002, 908, 3),
 ];
 /// CPU, memory, GPU and VRAM side by side.
-const RESOURCES_PAGE: [Slot; 5] = [
-    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::CpuGraph, 278, 560, 1),
+const RESOURCES_PAGE: [Slot; 4] = [
+    slot(Item::CpuGraph, APPS_CLOSE_X, 668, 1),
     slot(Item::Memory, 854, 360, 2),
     slot(Item::Gpu, 1_230, 480, 3),
     slot(Item::Vram, 1_726, 444, 4),
@@ -1406,6 +1405,7 @@ impl StockBar {
             Item::PlayerRadio => StockAction::Player(PlayerOp::Radio),
             Item::QueueEntry(index) => StockAction::PlayerJump(index),
             Item::CpuGraph if self.page == Page::System => StockAction::OpenPage(Page::Resources),
+            Item::CpuGraph if self.page == Page::Resources => StockAction::ClosePage,
             Item::Network => StockAction::OpenPage(Page::Network),
             Item::NetVpn => StockAction::ToggleVpn,
             Item::CpuGraph
@@ -3360,14 +3360,14 @@ mod tests {
         assert_eq!(centre(system, Item::CpuGraph), Some(StockAction::OpenPage(Page::Resources)));
         assert_eq!(centre(system, Item::Network), Some(StockAction::OpenPage(Page::Network)));
         assert_eq!(centre(system, Item::Thermal), None);
-        // the band: CPU, memory, GPU and VRAM only read, the close key goes back
+        // the band: memory, GPU and VRAM only read, the CPU graph (same icon) goes back
         let resources = bar.with_page(Page::Resources);
         let kinds: Vec<Item> = resources.page_items().iter().map(|item| item.item).collect();
-        assert_eq!(kinds, [Item::Close, Item::CpuGraph, Item::Memory, Item::Gpu, Item::Vram]);
-        for kind in [Item::CpuGraph, Item::Memory, Item::Gpu, Item::Vram] {
+        assert_eq!(kinds, [Item::CpuGraph, Item::Memory, Item::Gpu, Item::Vram]);
+        for kind in [Item::Memory, Item::Gpu, Item::Vram] {
             assert_eq!(centre(resources, kind), None);
         }
-        assert_eq!(centre(resources, Item::Close), Some(StockAction::ClosePage));
+        assert_eq!(centre(resources, Item::CpuGraph), Some(StockAction::ClosePage));
         // network page: wifi and IP read, the VPN key switches
         let network = bar.with_page(Page::Network);
         assert_eq!(centre(network, Item::NetWifi), None);
