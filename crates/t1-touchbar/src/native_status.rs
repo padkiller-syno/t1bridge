@@ -222,10 +222,17 @@ impl NativeStatus {
     }
 
     /// GNOME idle monitor (keyboard, pointer, keys sent by the bar): inactivity as a
-    /// panel level; `Active` when it cannot be read (KDE, Mutter missing).
+    /// panel level; `Active` when it cannot be read (Mutter missing). KDE has no idle
+    /// time on the bus (`GetSessionIdleTime` is not supported under Wayland): there,
+    /// `t1-idle` (swayidle, `ext-idle-notify` of KWin) writes the level in
+    /// `$XDG_RUNTIME_DIR/t1-idle` and removes it on activity.
     fn idle(&mut self) -> IdleLevel {
         if self.kde() {
-            return IdleLevel::Active;
+            return self
+                .runtime
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join("t1-idle")).ok())
+                .map_or(IdleLevel::Active, |text| idle_from_file(&text));
         }
         self.bus
             .call_method(
@@ -875,8 +882,26 @@ fn output_kind(sink: &protocol::SinkInfo) -> OutputKind {
     }
 }
 
+/// Level written by `t1-idle` (`dim` or `off`); anything else counts as active.
+fn idle_from_file(text: &str) -> IdleLevel {
+    match text.trim() {
+        "off" => IdleLevel::Off,
+        "dim" => IdleLevel::Dim,
+        _ => IdleLevel::Active,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kde_idle_level_comes_from_the_t1_idle_file() {
+        use super::idle_from_file as level;
+        assert_eq!(level("off\n"), IdleLevel::Off);
+        assert_eq!(level("dim"), IdleLevel::Dim);
+        assert_eq!(level(""), IdleLevel::Active);
+        assert_eq!(level("autre"), IdleLevel::Active);
+    }
+
     #[test]
     fn kde_theme_follows_automatic_switching_then_the_package() {
         use super::theme_from_color_scheme as gnome;

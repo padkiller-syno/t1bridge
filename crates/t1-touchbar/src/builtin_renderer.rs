@@ -59,6 +59,10 @@ const GAUGE_EASE_INTERVAL: Duration = Duration::from_millis(16);
 const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
 /// Same tap again within this delay = a bounce of the digitizer, not a new press.
 const TAP_BOUNCE: Duration = Duration::from_millis(400);
+/// The agenda opens on a double tap: a second tap within this window of the first one.
+/// Closer than [`DOUBLE_TAP_MIN`] it is a digitizer bounce of the same finger.
+const DOUBLE_TAP_MAX: Duration = Duration::from_millis(500);
+const DOUBLE_TAP_MIN: Duration = Duration::from_millis(100);
 const HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(90);
 /// Long press on the main-bar Plexamp reading: the system page (its tap opens Plexamp).
 const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -2306,6 +2310,8 @@ struct InputInterpreter {
     long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
     last_tap: Option<(StockAction, Duration)>,
+    /// First tap on the agenda, waiting for the second one ([`DOUBLE_TAP_MAX`]).
+    calendar_tap: Option<Duration>,
     /// Every gesture and its outcome go to the journal (flag file [`TOUCH_DEBUG_FLAG`]).
     debug: bool,
 }
@@ -2335,6 +2341,7 @@ impl InputInterpreter {
             scrub: None,
             long_press_at: None,
             last_tap: None,
+            calendar_tap: None,
             debug: false,
         })
     }
@@ -2497,6 +2504,33 @@ impl InputInterpreter {
                 eprintln!("t1-touch: rejet : {action:?} supprimée (fin d'une répétition)");
                 continue;
             }
+            // The agenda opens on a double tap only (a single one does nothing).
+            if action == StockAction::OpenCalendar {
+                match self.calendar_tap.map(|at| now.saturating_sub(at)) {
+                    Some(gap) if gap < DOUBLE_TAP_MIN => {
+                        eprintln!("t1-touch: rejet : agenda, rebond à {}ms de la 1re tape", gap.as_millis());
+                        continue;
+                    }
+                    Some(gap) if gap <= DOUBLE_TAP_MAX => {
+                        self.calendar_tap = None;
+                        self.last_tap = Some((action, now));
+                        if logged {
+                            eprintln!("t1-touch:   -> {action:?} (double tape, {}ms)", gap.as_millis());
+                        }
+                        if !actions.contains(&action) {
+                            actions.push(action);
+                        }
+                        continue;
+                    }
+                    _ => {
+                        self.calendar_tap = Some(now);
+                        if logged {
+                            eprintln!("t1-touch:   -> agenda : 1re tape, attente de la 2e");
+                        }
+                        continue;
+                    }
+                }
+            }
             // The T2 digitizer sometimes splits one finger into several short contacts: each one
             // ended in a tap, so a toggle key flipped 2 to 5 times per press (even = no effect).
             // The same tap within TAP_BOUNCE of the previous one (or of its bounces) is dropped.
@@ -2596,7 +2630,7 @@ impl InputInterpreter {
 }
 
 /// Main-bar items whose long press opens the system page instead of their tap
-/// action: the Plexamp reading (tap = Plexamp) and the agenda (tap = GNOME Agenda).
+/// action: the Plexamp reading (tap = Plexamp) and the agenda (double tap = calendar).
 const fn long_press_opens_system(action: StockAction) -> bool {
     matches!(action, StockAction::OpenPage(Page::Player) | StockAction::OpenCalendar)
 }
@@ -3502,11 +3536,25 @@ mod tests {
         interpreter.ingest(&held(700_000_000), None).expect("still held");
         let release = interpreter.ingest(&input(800_000_000, false, Vec::new()), None).expect("release");
         assert!(release.actions.is_empty());
-        // a short touch still opens GNOME Agenda
+        // a single short touch does nothing: the agenda opens on a double tap
         let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
         interpreter.ingest(&held(1), None).expect("press");
         let release = interpreter.ingest(&input(100_000_000, false, Vec::new()), None).expect("release");
+        assert!(release.actions.is_empty());
+        // a bounce 30 ms later is not the second tap
+        interpreter.ingest(&held(110_000_000), None).expect("bounce press");
+        let release = interpreter.ingest(&input(130_000_000, false, Vec::new()), None).expect("bounce release");
+        assert!(release.actions.is_empty());
+        interpreter.ingest(&held(300_000_000), None).expect("second press");
+        let release = interpreter.ingest(&input(350_000_000, false, Vec::new()), None).expect("second release");
         assert_eq!(release.actions, [StockAction::OpenCalendar]);
+        // two taps too far apart: still nothing
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        interpreter.ingest(&held(1), None).expect("press");
+        interpreter.ingest(&input(100_000_000, false, Vec::new()), None).expect("release");
+        interpreter.ingest(&held(800_000_000), None).expect("late press");
+        let release = interpreter.ingest(&input(900_000_000, false, Vec::new()), None).expect("late release");
+        assert!(release.actions.is_empty());
     }
 
     #[test]
