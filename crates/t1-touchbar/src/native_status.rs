@@ -832,6 +832,11 @@ fn call_app(output: &protocol::SourceOutputInfo) -> Option<CallApp> {
     let binary = prop_text(&output.props, Prop::ApplicationProcessBinary).to_lowercase();
     let media = prop_text(&output.props, Prop::MediaName);
     let everything = format!("{name} {id} {binary}");
+    // No application at all: the input of a DSP (filter-chain loaded by WirePlumber, e.g.
+    // effect_input.t2-151-mic), always present, never a call (seen as a call, 01/12/2026).
+    if everything.trim().is_empty() {
+        return None;
+    }
     if NOT_CALLS.iter().any(|skip| everything.contains(skip)) {
         return None;
     }
