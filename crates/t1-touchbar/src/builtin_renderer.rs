@@ -28,6 +28,7 @@ use crate::overlay_state::{OverlayState, OverlayWatcher};
 use crate::player::PlayerOp;
 use crate::stock_art::AppIcon;
 use crate::stock_slice::{
+    CLIPBOARD_SLOTS,
     AUDIO_OPEN,
     AudioOutput, FunctionKey, Page, StepDirection, StockAction, StockBar, StockCapabilities,
     StockLevels,
@@ -92,6 +93,8 @@ const AUDIO_ANIMATION: Duration = Duration::from_millis(180);
 /// The unfolded volume folds back once left untouched this long.
 const AUDIO_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIPBOARD_COPY_QUIET: Duration = Duration::from_secs(2);
+/// Sweep (display pixels) across the clipboard page that turns one page of entries.
+const CLIPBOARD_SWIPE: f64 = 260.0;
 /// System readings: every second on the system page, every two on the main page.
 const SYSTEM_PAGE_INTERVAL: Duration = Duration::from_secs(1);
 const SYSTEM_METER_INTERVAL: Duration = Duration::from_secs(2);
@@ -1036,12 +1039,29 @@ impl RendererSession {
                 dispatch_desktop(provider, DesktopAction::SetPowerProfile(profile));
                 Ok(())
             }
-            StockAction::CopyClipboard(index) => {
-                if usize::from(index) < self.system.clipboard.len() {
+            StockAction::CopyClipboard(slot) => {
+                let index = self.system.clipboard_offset + usize::from(slot);
+                if let (true, Ok(index)) = (index < self.system.clipboard.len(), u8::try_from(index)) {
                     dispatch_desktop(provider, DesktopAction::CopyClipboard(index));
                     self.clipboard_copied_at = Some(self.now);
                     self.set_page(Page::Main);
                 }
+                Ok(())
+            }
+            StockAction::ClipboardPage(step) => {
+                let length = self.system.clipboard.len();
+                let last = length.saturating_sub(1) / CLIPBOARD_SLOTS * CLIPBOARD_SLOTS;
+                let offset = self.system.clipboard_offset;
+                let next = if step > 0 {
+                    (offset + CLIPBOARD_SLOTS).min(last)
+                } else {
+                    offset.saturating_sub(CLIPBOARD_SLOTS)
+                };
+                if next != offset {
+                    self.system.clipboard_offset = next;
+                    self.dirty = true;
+                }
+                self.page_touched_at = self.now;
                 Ok(())
             }
             StockAction::SetTheme(theme) => {
@@ -1707,6 +1727,8 @@ impl RendererSession {
         // any page change folds the main-page volume at once
         self.audio_target = 0;
         let stock = self.stock.with_page(page).with_audio_open(0);
+        // the clipboard page always opens on the newest entries
+        self.system.clipboard_offset = 0;
         if stock != self.stock {
             self.stock = stock;
             self.input.set_stock(stock);
@@ -1816,6 +1838,8 @@ impl RendererSession {
         if self.stock.page() == Page::Clipboard {
             let history = crate::desktop_provider::clipboard_history();
             if history != self.system.clipboard {
+                // a new copy moves every entry: back to the newest ones
+                self.system.clipboard_offset = 0;
                 self.system.clipboard = history;
                 self.dirty = true;
             }
@@ -2367,6 +2391,8 @@ struct InputInterpreter {
     suppress_tap: Option<StockAction>,
     /// Waveform position under a dragging finger, sent as one seek on release.
     scrub: Option<u16>,
+    /// Where the finger sweeping the clipboard page last turned a page.
+    clip_swipe_x: Option<f64>,
     /// When the finger held on the Plexamp reading becomes a long press.
     long_press_at: Option<Duration>,
     /// Last tap action and when it (or a bounce of it) was seen, for [`TAP_BOUNCE`].
@@ -2400,6 +2426,7 @@ impl InputInterpreter {
             repeat: None,
             suppress_tap: None,
             scrub: None,
+            clip_swipe_x: None,
             long_press_at: None,
             last_tap: None,
             calendar_tap: None,
@@ -2531,6 +2558,27 @@ impl InputInterpreter {
             {
                 eprintln!("t1-touch: rejet : tape sous l'invite Touch ID ({overlay_state:?}) x={:.0}", contact.x());
                 continue;
+            }
+            if self.stock.page() == Page::Clipboard && !self.fn_pressed {
+                match gesture {
+                    crate::gesture::Gesture::DragStart(contact) => {
+                        self.clip_swipe_x = Some(contact.x());
+                        continue;
+                    }
+                    crate::gesture::Gesture::Drag { to, .. } => {
+                        if let Some(anchor) = self.clip_swipe_x {
+                            let moved = to.x() - anchor;
+                            if moved.abs() >= CLIPBOARD_SWIPE {
+                                // finger to the left = the list moves on to older entries
+                                actions.push(StockAction::ClipboardPage(if moved < 0.0 { 1 } else { -1 }));
+                                self.clip_swipe_x = Some(to.x());
+                            }
+                        }
+                        continue;
+                    }
+                    crate::gesture::Gesture::Release(_) => self.clip_swipe_x = None,
+                    _ => {}
+                }
             }
             let dragged = match gesture {
                 crate::gesture::Gesture::DragStart(contact)
@@ -2780,6 +2828,7 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::ToggleFullCharge
         | StockAction::SetTheme(_)
         | StockAction::CopyClipboard(_)
+        | StockAction::ClipboardPage(_)
         | StockAction::ExpandAudio
         | StockAction::TogglePower
         | StockAction::Player(_)
@@ -3662,6 +3711,39 @@ mod tests {
         let release = interpreter.ingest(&input(60_000_000, false, Vec::new()), None).expect("release");
         assert_eq!(release.actions, [StockAction::Player(PlayerOp::Seek(last))]);
         assert!(interpreter.scrub.is_none());
+    }
+
+    #[test]
+    fn a_sweep_on_the_clipboard_page_turns_pages_without_copying() {
+        let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
+        let stock = StockBar::new(2_170, 60, StockCapabilities::default())
+            .unwrap()
+            .with_page(Page::Clipboard);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        let mut actions = Vec::new();
+        // to the left over two page widths: two pages older, no copy
+        for (time, x) in [(1, 1_600), (20_000_000, 1_400), (40_000_000, 1_250), (60_000_000, 950)] {
+            actions.extend(
+                interpreter
+                    .ingest(&input(time, false, vec![contact(1, x, 30)]), None)
+                    .expect("sweep")
+                    .actions,
+            );
+        }
+        actions.extend(interpreter.ingest(&input(80_000_000, false, Vec::new()), None).expect("release").actions);
+        assert_eq!(actions, [StockAction::ClipboardPage(1), StockAction::ClipboardPage(1)]);
+        assert!(interpreter.clip_swipe_x.is_none());
+        // back to the right: newer entries
+        let mut actions = Vec::new();
+        for (time, x) in [(100_000_000, 800), (120_000_000, 1_100)] {
+            actions.extend(
+                interpreter
+                    .ingest(&input(time, false, vec![contact(1, x, 30)]), None)
+                    .expect("sweep back")
+                    .actions,
+            );
+        }
+        assert_eq!(actions, [StockAction::ClipboardPage(-1)]);
     }
 
     #[test]

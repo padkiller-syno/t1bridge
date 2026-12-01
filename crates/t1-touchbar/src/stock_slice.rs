@@ -592,7 +592,11 @@ pub enum StockAction {
     ToggleFullCharge,
     SetTheme(ColorTheme),
     /// Makes this clipboard history entry (0 = newest) the clipboard content again.
+    /// The index is the slot on the page; the renderer adds the page shown.
     CopyClipboard(u8),
+    /// Finger swept across the clipboard page: +1 shows the four older
+    /// entries, -1 the four newer ones.
+    ClipboardPage(i8),
     /// Unfolds the compact volume key of the main page (mute, slider, output).
     ExpandAudio,
     /// Unfolds (or folds back) the power profiles from the battery of the system page.
@@ -766,7 +770,10 @@ const LOVED: Rgb = Rgb {
     blue: 88,
 };
 
-/// Clipboard history: the four newest entries; a touch copies one back.
+/// Entries shown at once on the clipboard page.
+pub const CLIPBOARD_SLOTS: usize = 4;
+
+/// Clipboard history: four entries (a sweep shows the older ones); a touch copies one back.
 const CLIPBOARD_PAGE: [Slot; 5] = [
     slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::ClipEntry(0), 278, 461, 1),
@@ -1401,7 +1408,42 @@ impl StockBar {
             }
             start = end;
         }
+        if self.page() == Page::Clipboard {
+            self.draw_clipboard_pages(frame, system);
+        }
         Ok(())
+    }
+
+    /// One dash per page of four entries under the history, the page shown
+    /// lit; nothing while everything fits on one page.
+    fn draw_clipboard_pages(self, frame: &mut Xrgb8888Frame<'_>, system: &SystemInfo) {
+        let pages = system.clipboard.len().div_ceil(CLIPBOARD_SLOTS);
+        if pages < 2 {
+            return;
+        }
+        let items = self.page_items();
+        let entries: Vec<Rectangle> = items
+            .iter()
+            .filter(|item| matches!(item.item, Item::ClipEntry(_)))
+            .map(|item| item.bounds)
+            .collect();
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return;
+        };
+        let shown = system.clipboard_offset / CLIPBOARD_SLOTS;
+        let dash = self.scaled_x(28);
+        let gap = self.scaled_x(10);
+        let height = self.scaled_y(3).max(2);
+        let count = u32::try_from(pages).unwrap_or(1);
+        let total = dash * count + gap * (count - 1);
+        let span_start = first.x;
+        let span = last.x + last.width - first.x;
+        let x0 = span_start + span.saturating_sub(total) / 2;
+        let y = (first.y + first.height).saturating_sub(self.scaled_y(6) + height);
+        for page in 0..count {
+            let alpha = if usize::try_from(page).is_ok_and(|page| page == shown) { 230 } else { 70 };
+            speck(frame, x0 + page * (dash + gap), y, (dash, height), LABEL, alpha);
+        }
     }
 
     /// Pressed (or playing) shading of a key.
@@ -1473,7 +1515,7 @@ impl StockBar {
             Item::Apps => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
             Item::ClipboardKey => stock_art::draw_symbol(frame, bounds, Symbol::Clipboard, LABEL)?,
             Item::ClipEntry(index) => {
-                let text = match system.clipboard.get(usize::from(index)) {
+                let text = match system.clipboard.get(system.clipboard_offset + usize::from(index)) {
                     Some(entry) => entry.as_str(),
                     None if index == 0 => "Historique vide",
                     None => "",
@@ -2989,6 +3031,33 @@ mod tests {
                 Some(StockAction::CopyClipboard(index))
             );
         }
+    }
+
+    #[test]
+    fn the_clipboard_page_shows_the_entries_of_its_offset_and_page_dashes() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Clipboard);
+        let mut system = SystemInfo::default();
+        system.clipboard = (0..9).map(|index| format!("entrée {index}")).collect();
+        let draw = |system: &SystemInfo| {
+            let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
+            let mut frame =
+                Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+            bar.render_page(&mut frame, false, StockLevels::default(), None, &[], system).unwrap();
+            pixels
+        };
+        let newest = draw(&system);
+        system.clipboard_offset = 4;
+        let older = draw(&system);
+        system.clipboard_offset = 8;
+        let oldest = draw(&system);
+        assert_ne!(newest, older);
+        assert_ne!(older, oldest);
+        // the page dashes: four entries fit on one page, five do not
+        let mut four = SystemInfo::default();
+        four.clipboard = (0..4).map(|index| format!("entrée {index}")).collect();
+        let mut five = four.clone();
+        five.clipboard.push("entrée 4".to_owned());
+        assert_ne!(draw(&four), draw(&five));
     }
 
     #[test]
