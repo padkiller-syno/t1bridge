@@ -59,6 +59,8 @@ const GAUGE_EASE_INTERVAL: Duration = Duration::from_millis(16);
 const HOLD_REPEAT_DELAY: Duration = Duration::from_millis(350);
 /// Same tap again within this delay = a bounce of the digitizer, not a new press.
 const TAP_BOUNCE: Duration = Duration::from_millis(400);
+/// A frame not released by the hardware service after this long is reported.
+const FRAME_STALL: Duration = Duration::from_secs(2);
 /// The agenda opens on a double tap: a second tap within this window of the first one.
 /// Closer than [`DOUBLE_TAP_MIN`] it is a digitizer bounce of the same finger.
 const DOUBLE_TAP_MAX: Duration = Duration::from_millis(500);
@@ -493,6 +495,9 @@ struct RendererSession {
     /// Start of the weather animation under way.
     weather_animation: Option<Duration>,
     in_flight: Option<InFlightFrame>,
+    /// When the frame in flight was sent, and whether its stall was reported.
+    in_flight_since: Option<Duration>,
+    stall_reported: bool,
     next_frame_id: u64,
     request_ids: RequestIds,
     pending: BTreeMap<u32, PendingRequest>,
@@ -578,6 +583,8 @@ impl RendererSession {
             panel: IdleLevel::Active,
             weather_animation: None,
             in_flight: None,
+            in_flight_since: None,
+            stall_reported: false,
             next_frame_id: FIRST_FRAME_ID,
             request_ids,
             pending: BTreeMap::new(),
@@ -634,6 +641,17 @@ impl RendererSession {
                     return Err(BuiltinRendererError::Protocol);
                 }
                 self.in_flight = None;
+                if let Some(since) = self.in_flight_since.take() {
+                    let waited = self.now.saturating_sub(since);
+                    if waited >= FRAME_STALL || self.stall_reported {
+                        eprintln!(
+                            "t1-touch: image {} libérée après {} ms",
+                            release.frame_id,
+                            waited.as_millis()
+                        );
+                    }
+                }
+                self.stall_reported = false;
                 self.submit_if_ready(connection)
             }
             ServiceMessage::InputFrame(frame) => {
@@ -645,6 +663,7 @@ impl RendererSession {
                 if !self.input.is_idle() || !outcome.actions.is_empty() {
                     self.page_touched_at = self.now;
                 }
+                let acted = !outcome.actions.is_empty();
                 for action in outcome.actions {
                     self.dispatch(action, connection, provider)?;
                 }
@@ -652,7 +671,23 @@ impl RendererSession {
                     self.send_cancel_touch_id(connection)?;
                 }
                 self.apply_pending_desktop_state()?;
-                self.submit_if_ready(connection)
+                let sent_before = self.next_frame_id;
+                self.submit_if_ready(connection)?;
+                if acted && self.input.debug {
+                    eprintln!(
+                        "t1-touch:   après l'action : page={:?}, applis ouvertes={}, image envoyée={}, \
+                         à redessiner={}, image en attente={:?} depuis {:?} ms, panneau={:?}, écran éteint={}",
+                        self.stock.page(),
+                        self.stock.apps_open(),
+                        self.next_frame_id != sent_before,
+                        self.dirty,
+                        self.in_flight,
+                        self.in_flight_since.map(|at| self.now.saturating_sub(at).as_millis()),
+                        self.panel,
+                        self.display_off,
+                    );
+                }
+                Ok(())
             }
             ServiceMessage::HelloAck(_) => Err(BuiltinRendererError::Protocol),
         }
@@ -1183,6 +1218,7 @@ impl RendererSession {
             frame_id,
             acknowledged: false,
         });
+        self.in_flight_since = Some(self.now);
         self.dirty = false;
         Ok(())
     }
@@ -1306,6 +1342,7 @@ impl RendererSession {
     ) -> Result<(), BuiltinRendererError> {
         self.now = now;
         self.advance_touch_debug(now);
+        self.report_frame_stall(now);
         self.advance_idle(now);
         self.advance_overlay_fade(now);
         self.advance_enrollment_progress(now);
@@ -1614,6 +1651,27 @@ impl RendererSession {
 
     /// Turns the touch journal on or off with its flag file; on turning on,
     /// writes the whole input state (what a dead key needs to be understood).
+    /// Logs once (always, not only in debug) a frame the hardware service has
+    /// not released after `FRAME_STALL`: nothing else is drawn until it is.
+    fn report_frame_stall(&mut self, now: Duration) {
+        if self.stall_reported {
+            return;
+        }
+        let (Some(frame), Some(since)) = (self.in_flight, self.in_flight_since) else {
+            return;
+        };
+        let waited = now.saturating_sub(since);
+        if waited >= FRAME_STALL {
+            self.stall_reported = true;
+            eprintln!(
+                "t1-touch: image {} toujours en attente après {} ms (acquittée={}) : plus aucun rendu",
+                frame.frame_id,
+                waited.as_millis(),
+                frame.acknowledged
+            );
+        }
+    }
+
     fn advance_touch_debug(&mut self, now: Duration) {
         if self.touch_debug_checked_at.is_some_and(|at| now.saturating_sub(at) < TOUCH_DEBUG_CHECK) {
             return;
