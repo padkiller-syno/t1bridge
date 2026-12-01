@@ -1318,7 +1318,8 @@ impl StockBar {
             Item::Apps => StockAction::OpenPage(Page::Tools),
             Item::AppsLauncher => StockAction::ToggleApps,
             Item::Timer => StockAction::TimerToggle,
-            Item::TimerChip => StockAction::OpenPage(Page::Tools),
+            Item::TimerChip if self.timer_on => StockAction::OpenPage(Page::Tools),
+            Item::TimerChip => StockAction::TimerToggle,
             Item::Close => StockAction::ClosePage,
             Item::Lights => StockAction::OpenPage(Page::Lights),
             Item::MediaPrevious => StockAction::MediaPrevious,
@@ -1653,7 +1654,7 @@ impl StockBar {
                     Some(left) => (format!("{}:{:02}", left / 60, left % 60), PROGRESS_FILL),
                     None if levels.timer_ringing && item.item == Item::Timer => ("Terminé".to_owned(), MUTED_LABEL),
                     None if levels.timer_ringing => ("0:00".to_owned(), MUTED_LABEL),
-                    None if item.item == Item::TimerChip => (String::new(), LABEL),
+                    None if item.item == Item::TimerChip => (format!("{} min", levels.timer_minutes), LABEL),
                     None => (format!("Minuteur · {} min", levels.timer_minutes), LABEL),
                 };
                 self.draw_icon_and_label(frame, bounds, Symbol::Timer, &text, color)?;
@@ -2793,8 +2794,7 @@ impl StockBar {
             | Item::Mic
             | Item::Effects
             | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
-            Item::Apps | Item::ClipboardKey | Item::Timer => true,
-            Item::TimerChip => self.timer_on,
+            Item::Apps | Item::ClipboardKey | Item::Timer | Item::TimerChip => true,
             Item::AppsLauncher => self.app_count > 0,
             Item::Close
             | Item::SystemMeter
@@ -3129,6 +3129,7 @@ mod tests {
         let expected = [
             (Item::Apps, Some(StockAction::OpenPage(Page::Tools))),
             (Item::Lights, Some(StockAction::OpenPage(Page::Lights))),
+            (Item::TimerChip, Some(StockAction::TimerToggle)),
             (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
             (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
             (Item::MediaNext, Some(StockAction::MediaNext)),
@@ -3141,6 +3142,10 @@ mod tests {
             assert_eq!(item.item, kind);
             assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
         }
+        // while the timer runs, the chip opens Tools (where it can be cancelled)
+        let running = bar.with_timer(true);
+        let chip = items.iter().find(|item| item.item == Item::TimerChip).unwrap().bounds;
+        assert_eq!(running.action_at(at(chip.x + chip.width / 2), false), Some(StockAction::OpenPage(Page::Tools)));
         // a drag along the compact volume key sets the volume, ends included
         let audio = items.iter().find(|item| item.item == Item::AudioKey).unwrap().bounds;
         assert_eq!(bar.drag_action_at(at(audio.x), false), Some(StockAction::SetVolume(0)));
