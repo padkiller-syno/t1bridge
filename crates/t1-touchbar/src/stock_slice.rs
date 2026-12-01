@@ -413,6 +413,12 @@ pub struct StockLevels {
     pub theme: Option<ColorTheme>,
     /// Battery of the headset (USB dongle) in percent; `None` without one.
     pub headset_battery: Option<u8>,
+    /// Seconds left on the timer; `None` when it is not running.
+    pub timer_remaining: Option<u32>,
+    /// Duration the timer starts with (minutes), set by a drag on its key.
+    pub timer_minutes: u8,
+    /// The timer has just ended: its key blinks.
+    pub timer_ringing: bool,
 }
 
 /// Application recognised from the stream recording the microphone.
@@ -550,6 +556,8 @@ pub enum Page {
     PlayerMenu,
     /// The next tracks of the Plexamp queue; a touch plays one.
     PlayerQueue,
+    /// Tools: clipboard, launcher, timer.
+    Tools,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -607,6 +615,10 @@ pub enum StockAction {
     /// Finger dragged on the waveform (thousandths): shown at once, the seek is
     /// sent once, when the finger lifts.
     PlayerScrub(u16),
+    /// Starts the timer, or cancels the one running.
+    TimerToggle,
+    /// Duration of the next timer, in minutes (drag on the timer key).
+    SetTimerMinutes(u8),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -646,8 +658,14 @@ impl From<FramebufferError> for StockSliceError {
 enum Item {
     Apps,
     Close,
-    /// Main bar key opening the clipboard history.
+    /// Tools page key opening the clipboard history.
     ClipboardKey,
+    /// Tools page key opening the application launcher.
+    AppsLauncher,
+    /// Main-page chip with the time left; a tap opens the tools page.
+    TimerChip,
+    /// Tools page timer: a tap starts or cancels it, a drag sets the duration.
+    Timer,
     /// One key for both lights: a tap opens the lights page, a drag on the
     /// left (display) or right (keyboard) half sets that level.
     Lights,
@@ -728,7 +746,7 @@ const fn slot(item: Item, x: u32, width: u32, group: u8) -> Slot {
 const MAIN_PAGE: [Slot; 6] = [
     slot(Item::Apps, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
     slot(Item::Lights, 278, 280, 1),
-    slot(Item::ClipboardKey, 574, 140, 2),
+    slot(Item::TimerChip, 574, 140, 2),
     slot(Item::MediaPrevious, 730, 152, 3),
     slot(Item::MediaPlayPause, 890, 152, 3),
     slot(Item::MediaNext, 1_050, 152, 3),
@@ -901,6 +919,14 @@ const CALL_PAGE: [Slot; 6] = [
     slot(Item::VolumePill, 1_706, 464, 3),
 ];
 
+/// Clipboard, launcher and timer.
+const TOOLS_PAGE: [Slot; 4] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::ClipboardKey, 278, 280, 1),
+    slot(Item::AppsLauncher, 574, 280, 2),
+    slot(Item::Timer, 870, 1_300, 3),
+];
+
 /// Width kept for the icon at the left of sliders, the meter and labelled keys.
 const ICON_ZONE: u32 = 64;
 /// Width kept for the value at the right of sliders and meters.
@@ -927,6 +953,8 @@ pub struct StockBar {
     page: Page,
     /// A call is in progress: the main-page meter becomes a way back to the call page.
     call_active: bool,
+    /// A timer runs or rings: its chip shows on the main page.
+    timer_on: bool,
     /// Plexamp is the player: the main-page meter (showing the track) opens its page.
     plexamp: bool,
     /// A player plays and `t1-plexamp state` describes it: the main-page meter shows
@@ -962,6 +990,7 @@ impl StockBar {
                 app_count: 0,
                 page: Page::Main,
                 call_active: false,
+                timer_on: false,
                 plexamp: false,
                 reading: false,
                 forecast: false,
@@ -1024,6 +1053,12 @@ impl StockBar {
     #[must_use]
     pub const fn capabilities_contain(self, capability: StockCapabilities) -> bool {
         self.capabilities.contains(capability)
+    }
+
+    /// Same bar knowing whether a timer runs (or rings): its chip shows on the main page.
+    #[must_use]
+    pub const fn with_timer(self, on: bool) -> Self {
+        Self { timer_on: on, ..self }
     }
 
     /// Same bar knowing whether a call is in progress.
@@ -1240,6 +1275,10 @@ impl StockBar {
             .find(|item| x >= item.bounds.x && x < item.bounds.x + item.bounds.width)?;
         match item.item {
             Item::PlayerWave => Some(StockAction::PlayerScrub(self.wave_permille(item.bounds, x))),
+            // 5 to 90 minutes along the key
+            Item::Timer => Some(StockAction::SetTimerMinutes(
+                5 + u8::try_from(u32::from(self.drag_value(item.bounds.x, item.bounds.width, x)) * 85 / 100).unwrap_or(85),
+            )),
             Item::Lights => {
                 let half = item.bounds.width / 2;
                 let (start, capability) = if x < item.bounds.x + half {
@@ -1276,7 +1315,10 @@ impl StockBar {
             return None;
         }
         Some(match item.item {
-            Item::Apps => StockAction::ToggleApps,
+            Item::Apps => StockAction::OpenPage(Page::Tools),
+            Item::AppsLauncher => StockAction::ToggleApps,
+            Item::Timer => StockAction::TimerToggle,
+            Item::TimerChip => StockAction::OpenPage(Page::Tools),
             Item::Close => StockAction::ClosePage,
             Item::Lights => StockAction::OpenPage(Page::Lights),
             Item::MediaPrevious => StockAction::MediaPrevious,
@@ -1605,7 +1647,17 @@ impl StockBar {
             _ => GAUGE_FILL,
         };
         match item.item {
-            Item::Apps => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
+            Item::Apps | Item::AppsLauncher => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
+            Item::Timer | Item::TimerChip => {
+                let (text, color) = match levels.timer_remaining {
+                    Some(left) => (format!("{}:{:02}", left / 60, left % 60), PROGRESS_FILL),
+                    None if levels.timer_ringing && item.item == Item::Timer => ("Terminé".to_owned(), MUTED_LABEL),
+                    None if levels.timer_ringing => ("0:00".to_owned(), MUTED_LABEL),
+                    None if item.item == Item::TimerChip => (String::new(), LABEL),
+                    None => (format!("Minuteur · {} min", levels.timer_minutes), LABEL),
+                };
+                self.draw_icon_and_label(frame, bounds, Symbol::Timer, &text, color)?;
+            }
             Item::ClipboardKey => stock_art::draw_symbol(frame, bounds, Symbol::Clipboard, LABEL)?,
             Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
             Item::Lights => {
@@ -2701,6 +2753,7 @@ impl StockBar {
             Page::Player => &PLAYER_PAGE,
             Page::PlayerMenu => &PLAYER_MENU_PAGE,
             Page::PlayerQueue => &PLAYER_QUEUE_PAGE,
+            Page::Tools => &TOOLS_PAGE,
         };
         slots
             .iter()
@@ -2740,8 +2793,9 @@ impl StockBar {
             | Item::Mic
             | Item::Effects
             | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
-            Item::Apps => self.app_count > 0,
-            Item::ClipboardKey => true,
+            Item::Apps | Item::ClipboardKey | Item::Timer => true,
+            Item::TimerChip => self.timer_on,
+            Item::AppsLauncher => self.app_count > 0,
             Item::Close
             | Item::SystemMeter
             | Item::Forecast
@@ -3030,7 +3084,7 @@ mod tests {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
-        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call] {
+        for page in [Page::Main, Page::Volume, Page::Lights, Page::System, Page::Call, Page::Tools] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
             let mut right = bar.escape_right();
@@ -3043,14 +3097,38 @@ mod tests {
     }
 
     #[test]
+    fn tools_page_keys_open_pages_and_act() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
+            .unwrap()
+            .with_apps(3, false)
+            .with_page(Page::Tools);
+        let expected = [
+            (Item::Close, Some(StockAction::ClosePage)),
+            (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
+            (Item::AppsLauncher, Some(StockAction::ToggleApps)),
+            (Item::Timer, Some(StockAction::TimerToggle)),
+        ];
+        let items = bar.page_items();
+        assert_eq!(items.len(), expected.len());
+        for (item, (kind, action)) in items.iter().zip(expected) {
+            assert_eq!(item.item, kind);
+            assert_eq!(bar.action_at(at(item.bounds.x + item.bounds.width / 2), false), action);
+        }
+        let timer = items[3];
+        assert_eq!(
+            bar.drag_action_at(at(timer.bounds.x), false),
+            Some(StockAction::SetTimerMinutes(5))
+        );
+    }
+
+    #[test]
     fn main_page_keys_open_pages_and_act() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all())
             .unwrap()
             .with_apps(3, false);
         let expected = [
-            (Item::Apps, Some(StockAction::ToggleApps)),
+            (Item::Apps, Some(StockAction::OpenPage(Page::Tools))),
             (Item::Lights, Some(StockAction::OpenPage(Page::Lights))),
-            (Item::ClipboardKey, Some(StockAction::OpenPage(Page::Clipboard))),
             (Item::MediaPrevious, Some(StockAction::MediaPrevious)),
             (Item::MediaPlayPause, Some(StockAction::MediaPlayPause)),
             (Item::MediaNext, Some(StockAction::MediaNext)),
@@ -3095,9 +3173,13 @@ mod tests {
             open.action_at(at(more.x + more.width / 2), false),
             Some(StockAction::OpenPage(Page::Volume))
         );
-        // the launcher key needs entries
+        // the main-page key opens the tools; the launcher key inside them needs entries
         let no_apps = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
-        assert_eq!(no_apps.action_at(at(APPS_CLOSE_X + 10), false), None);
+        assert_eq!(
+            no_apps.action_at(at(APPS_CLOSE_X + 10), false),
+            Some(StockAction::OpenPage(Page::Tools))
+        );
+        assert_eq!(no_apps.with_page(Page::Tools).action_at(at(600), false), None);
     }
 
     #[test]
@@ -3431,7 +3513,12 @@ mod tests {
             headset_battery: Some(64),
             ..levels
         };
+        let timer_running = StockLevels { timer_remaining: Some(1_134), timer_minutes: 25, ..levels };
+        let timer_idle = StockLevels { timer_minutes: 25, ..levels };
         for (name, page, open, levels) in [
+            ("main-minuteur", Page::Main, 0, timer_running),
+            ("outils", Page::Tools, 0, timer_idle),
+            ("outils-minuteur", Page::Tools, 0, timer_running),
             ("main", Page::Main, 0, levels),
             ("main-lecture", Page::Main, 0, headset),
             ("main-deploiement", Page::Main, 600, headset),
@@ -3453,6 +3540,7 @@ mod tests {
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             bar.with_page(page)
+                .with_timer(name == "main-minuteur")
                 .with_plexamp(name.starts_with("plexamp"))
                 .with_reading(name.starts_with("plexamp"))
                 .with_audio_open(open)

@@ -59,6 +59,9 @@ pub(crate) enum Symbol {
     WeatherShowers,
     WeatherSnow,
     WeatherStorm,
+    Timer,
+    Screenshot,
+    Record,
 }
 
 /// Horizontal placement of a text run inside its bounds.
@@ -359,6 +362,9 @@ pub(crate) fn draw_symbol(
         Symbol::WeatherShowers => stock_icons::WEATHER_SHOWERS,
         Symbol::WeatherSnow => stock_icons::WEATHER_SNOW,
         Symbol::WeatherStorm => stock_icons::WEATHER_STORM,
+        Symbol::Timer => stock_icons::TIMER,
+        Symbol::Screenshot => stock_icons::SCREENSHOT,
+        Symbol::Record => stock_icons::RECORD,
     };
     draw_label(frame, bounds, mask, color)
 }

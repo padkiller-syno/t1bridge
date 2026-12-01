@@ -71,6 +71,11 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 const OVERLAY_FADE_DURATION: Duration = Duration::from_millis(150);
 const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
 /// Volume, lights and power pages go back to the main page after this idle time.
+/// Minutes of a timer started with a tap.
+const TIMER_DEFAULT_MINUTES: u8 = 25;
+/// How long a finished timer blinks.
+const TIMER_RING: Duration = Duration::from_secs(20);
+const TOOLS_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 /// The system monitor stays longer: it is read, not operated.
 const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -443,6 +448,11 @@ struct RendererSession {
     keyboard_restore: u8,
     /// Start of the current call (an application recording from the microphone).
     call_started_at: Option<Duration>,
+    /// Timer: minutes it starts with, end instant while it runs, end of the blinking.
+    timer_minutes: u8,
+    timer_ends_at: Option<Duration>,
+    timer_ring_until: Option<Duration>,
+    timer_shown: Option<u32>,
     /// Call page closed by the user: not reopened until the call ends.
     call_dismissed: bool,
     /// Last selection marker seen (`None` until the first desktop state).
@@ -544,6 +554,10 @@ impl RendererSession {
             system_sampled_at: None,
             keyboard_restore: DEFAULT_KEYBOARD_LEVEL,
             call_started_at: None,
+            timer_minutes: TIMER_DEFAULT_MINUTES,
+            timer_ends_at: None,
+            timer_ring_until: None,
+            timer_shown: None,
             call_dismissed: false,
             selection_seen: None,
             clipboard_refresh: false,
@@ -1046,6 +1060,27 @@ impl RendererSession {
                 }
                 Ok(())
             }
+            StockAction::TimerToggle => {
+                if self.timer_ends_at.is_some() || self.timer_ring_until.is_some() {
+                    self.timer_ends_at = None;
+                    self.timer_ring_until = None;
+                } else {
+                    let seconds = u64::from(self.timer_minutes) * 60;
+                    self.timer_ends_at = Some(self.now + Duration::from_secs(seconds));
+                }
+                self.timer_shown = None;
+                self.page_touched_at = self.now;
+                self.dirty = true;
+                Ok(())
+            }
+            StockAction::SetTimerMinutes(minutes) => {
+                if self.timer_ends_at.is_none() {
+                    self.timer_minutes = minutes.clamp(1, 180);
+                    self.dirty = true;
+                }
+                self.page_touched_at = self.now;
+                Ok(())
+            }
             StockAction::ClipboardScroll(scroll) => {
                 let scroll = scroll.min(clipboard_max_scroll(self.system.clipboard.len()));
                 self.set_clip_scroll(scroll);
@@ -1240,6 +1275,9 @@ impl RendererSession {
             .then(|| self.touch_view())
             .flatten();
         let call_seconds = self.call_seconds(self.now);
+        let timer_remaining = self.timer_remaining(self.now);
+        let timer_minutes = self.timer_minutes;
+        let timer_ringing = self.timer_ring_until.is_some() && self.now.as_secs() % 2 == 0;
         let mut frame = Xrgb8888Frame::new(
             self.dimensions.width(),
             self.dimensions.height(),
@@ -1257,6 +1295,9 @@ impl RendererSession {
                     keyboard_backlight: self.shown_levels.keyboard_backlight,
                     volume: self.shown_levels.volume,
                     call_seconds,
+                    timer_remaining,
+                    timer_minutes,
+                    timer_ringing,
                     ..self.levels
                 },
                 self.input.pressed(),
@@ -1352,6 +1393,7 @@ impl RendererSession {
         self.advance_touch_debug(now);
         self.report_frame_stall(now);
         self.advance_idle(now);
+        self.advance_timer(now);
         self.advance_overlay_fade(now);
         self.advance_enrollment_progress(now);
         self.advance_track(now);
@@ -1757,6 +1799,7 @@ impl RendererSession {
             Page::Clipboard => Some(CLIPBOARD_PAGE_TIMEOUT),
             Page::Player => Some(PLAYER_PAGE_TIMEOUT),
             Page::PlayerMenu | Page::PlayerQueue => Some(CLIPBOARD_PAGE_TIMEOUT),
+            Page::Tools => Some(TOOLS_PAGE_TIMEOUT),
             _ => None,
         };
         if timeout.is_some_and(|timeout| {
@@ -1840,6 +1883,44 @@ impl RendererSession {
                 self.system.clipboard = history;
                 self.dirty = true;
             }
+        }
+    }
+
+    /// Whole seconds left on the running timer (rounded up, so it shows the full time at the start).
+    fn timer_remaining(&self, now: Duration) -> Option<u32> {
+        self.timer_ends_at.map(|end| {
+            let left = end.saturating_sub(now);
+            u32::try_from(left.as_secs() + u64::from(left.subsec_nanos() > 0)).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// Counts the timer down, ends it (the bar wakes, the tools page opens and blinks) and stops the blinking.
+    fn advance_timer(&mut self, now: Duration) {
+        if self.timer_ends_at.is_some_and(|end| now >= end) {
+            self.timer_ends_at = None;
+            self.timer_ring_until = Some(now + TIMER_RING);
+            self.touched_at = Some(now);
+            if self.stock.page() == Page::Main {
+                self.set_page(Page::Tools);
+            }
+        }
+        if self.timer_ring_until.is_some_and(|until| now >= until) {
+            self.timer_ring_until = None;
+            self.dirty = true;
+        }
+        let shown = if self.timer_ring_until.is_some() {
+            Some(now.as_secs() as u32 % 2)
+        } else {
+            self.timer_remaining(now)
+        };
+        if shown != self.timer_shown {
+            self.timer_shown = shown;
+            self.dirty = true;
+        }
+        let stock = self.stock.with_timer(self.timer_ends_at.is_some() || self.timer_ring_until.is_some());
+        if stock != self.stock && self.input.is_idle() {
+            self.stock = stock;
+            self.input.set_stock(stock);
         }
     }
 
@@ -2012,6 +2093,7 @@ impl RendererSession {
         )
         .with_page(self.stock.page())
         .with_call(self.levels.call.is_some())
+        .with_timer(self.timer_ends_at.is_some() || self.timer_ring_until.is_some())
         .with_audio_open(self.stock.audio_open())
         // kept across a rebuild (a player appearing): no media keys flash meanwhile
         .with_reading(self.stock.reading())
@@ -2059,6 +2141,9 @@ impl RendererSession {
             effects: state.effects,
             call: self.levels.call,
             call_seconds: 0,
+            timer_remaining: None,
+            timer_minutes: 0,
+            timer_ringing: false,
             camera_live: state.camera_live,
             camera_blocked: state.camera_blocked,
             power_profile: state.power_profile,
@@ -2877,6 +2962,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::TogglePower
         | StockAction::Player(_)
         | StockAction::PlayerJump(_)
+        | StockAction::TimerToggle
+        | StockAction::SetTimerMinutes(_)
         | StockAction::PlayerScrub(_) => return None,
     })
 }
@@ -3631,12 +3718,13 @@ mod tests {
         interpreter
             .ingest(&input(3, false, vec![contact(2, 15, 8)]), None)
             .expect("inactive function press");
-        assert!(
+        // without fn the touch reaches the main page key (Tools) under it, never a function key
+        assert_eq!(
             interpreter
                 .ingest(&input(4, false, Vec::new()), None)
                 .expect("inactive function release")
-                .actions
-                .is_empty()
+                .actions,
+            [StockAction::OpenPage(Page::Tools)]
         );
     }
 
