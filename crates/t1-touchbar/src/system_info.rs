@@ -70,6 +70,8 @@ pub struct SystemInfo {
     pub vram_mib: Option<(u32, u32)>,
     /// Network throughput of the physical interfaces in bytes per second (received, sent).
     pub network_bytes_per_second: Option<(u64, u64)>,
+    /// The last `HISTORY` throughput readings (received, sent), oldest first.
+    pub net_history: VecDeque<(u64, u64)>,
     /// « Title — Artist » of the playing track (MPRIS), filled by the renderer.
     pub now_playing: Option<String>,
     /// Clipboard history, newest first (provider `clip-list`), filled by the renderer.
@@ -264,6 +266,12 @@ impl SystemSampler {
             Some((rate(received, previous_received), rate(sent, previous_sent)))
         });
         self.previous_network = Some((received, sent, now));
+        if let Some(rate) = info.network_bytes_per_second {
+            if info.net_history.len() == HISTORY {
+                info.net_history.pop_front();
+            }
+            info.net_history.push_back(rate);
+        }
     }
 }
 

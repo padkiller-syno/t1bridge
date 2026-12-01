@@ -2025,14 +2025,24 @@ impl StockBar {
                     || "↓ – · ↑ –".to_owned(),
                     |(received, sent)| format!("↓ {} · ↑ {}", rate_text(received), rate_text(sent)),
                 );
-                if system.net.vpn_active {
-                    let tag = self.scaled_x(150).min(bounds.width);
-                    let rest = Rectangle { width: bounds.width - tag, ..bounds };
+                let tag = if system.net.vpn_active { self.scaled_x(150).min(bounds.width) } else { 0 };
+                let text_width = self.scaled_x(400).min(bounds.width);
+                let graph_left = self.scaled_x(20);
+                let graph = Rectangle {
+                    x: bounds.x + graph_left,
+                    width: bounds.width.saturating_sub(graph_left + text_width + tag).max(1),
+                    ..bounds
+                };
+                self.draw_net_history(frame, graph, system)?;
+                let text_zone = Rectangle {
+                    x: bounds.x + bounds.width - tag - text_width,
+                    width: text_width,
+                    ..bounds
+                };
+                stock_art::draw_text(frame, text_zone, &text, LABEL, Align::Center)?;
+                if tag > 0 {
                     let vpn = Rectangle { x: bounds.x + bounds.width - tag, width: tag, ..bounds };
-                    stock_art::draw_text(frame, rest, &text, LABEL, Align::Center)?;
                     stock_art::draw_text(frame, vpn, "VPN", PROGRESS_FILL, Align::Center)?;
-                } else {
-                    stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
                 }
             }
             Item::NetWifi => {
@@ -2505,6 +2515,55 @@ impl StockBar {
                 },
                 color,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Network throughput wave: received bars (green) with the sent ones
+    /// (orange) beside them, square-root scaled against the busiest second of
+    /// the window (at least 100 ko/s, so idle noise stays low).
+    fn draw_net_history(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        area: Rectangle,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let top = self.scaled_y(12);
+        let height = self.scaled_y(36).max(1);
+        let slot = (area.width / u32::try_from(HISTORY).unwrap_or(1)).max(2);
+        let half = (slot / 2).max(1);
+        let right = area.x + area.width;
+        let peak = system
+            .net_history
+            .iter()
+            .flat_map(|(received, sent)| [*received, *sent])
+            .max()
+            .unwrap_or(0)
+            .max(100_000);
+        let scaled = |value: u64| -> u32 {
+            let ratio = u32::try_from(value * 1_000_000 / peak).unwrap_or(1_000_000).min(1_000_000);
+            (height * ratio.isqrt() / 1_000).max(1)
+        };
+        for (age, (received, sent)) in system.net_history.iter().rev().enumerate() {
+            let offset = slot * (u32::try_from(age).unwrap_or(u32::MAX) + 1);
+            if offset > area.width {
+                break;
+            }
+            for (value, color, x) in [
+                (*received, PROGRESS_FILL, right - offset),
+                (*sent, LOUD_GAUGE_FILL, right - offset + half),
+            ] {
+                let bar_height = scaled(value);
+                frame.fill_rectangle(
+                    Rectangle {
+                        x,
+                        y: area.y + top + height - bar_height,
+                        width: half.saturating_sub(u32::from(slot > 3)).max(1),
+                        height: bar_height,
+                    },
+                    color,
+                )?;
+            }
         }
         Ok(())
     }
@@ -3613,6 +3672,9 @@ mod tests {
         system.gpu_temperature_c = Some(64);
         system.gpu_busy_percent = Some(81);
         system.network_bytes_per_second = Some((12_345_678, 345_000));
+        system.net_history = (0..48_u64)
+            .map(|i| (((i * 37) % 11 + 1) * 1_100_000 * (i % 7 + 1) / 4, (i % 5) * 90_000 + 20_000))
+            .collect();
         system.now_playing = Some("Bohemian Rhapsody — Queen (Remastered 2011, version longue)".to_owned());
         system.clipboard = vec![
             "ssh benoit@192.168.0.223 journalctl -k -b".to_owned(),
