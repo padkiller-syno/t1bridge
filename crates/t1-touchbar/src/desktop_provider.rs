@@ -23,10 +23,10 @@ const STATUS_MAGIC: &str = "T1BRIDGE-DESKTOP";
 const STATUS_VERSION: &str = "1";
 const STATUS_OUTPUT_LIMIT: usize = 128;
 /// `clip-list`: a few lines of clipboard history, already shortened by the provider.
-const CLIPBOARD_OUTPUT_LIMIT: usize = 4_096;
+const CLIPBOARD_OUTPUT_LIMIT: usize = 16_384;
 const CLIPBOARD_DEADLINE: Duration = Duration::from_millis(1_500);
-/// Entries kept from `clip-list` (the clipboard page shows four).
-pub const CLIPBOARD_ENTRIES: usize = 4;
+/// Entries kept from `clip-list` (the clipboard page shows four at a time).
+pub const CLIPBOARD_ENTRIES: usize = 20;
 /// `plex-state`: Plexamp state lines (`t1-plexamp state`, at most 4 KiB).
 const PLAYER_OUTPUT_LIMIT: usize = 4_096;
 const PLAYER_DEADLINE: Duration = Duration::from_millis(2_500);
