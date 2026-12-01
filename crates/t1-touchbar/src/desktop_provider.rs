@@ -199,6 +199,8 @@ pub enum DesktopAction {
     PlayerState,
     /// Reads wifi, IP and VPN (`net-state`); the result is published for [`take_net_info`].
     NetState,
+    /// Opens the application that sent the notification on the banner (`open-notification`, detached).
+    OpenNotification,
     /// Brings the WireGuard connection up, or down when it is up (`toggle-vpn`, detached).
     ToggleVpn,
     /// Plexamp command (`plex-cmd`), detached by the provider.
@@ -657,6 +659,9 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         }
         ProviderOperation::Desktop(DesktopAction::NetState) => {
             arguments.push(OsString::from("net-state"));
+        }
+        ProviderOperation::Desktop(DesktopAction::OpenNotification) => {
+            arguments.push(OsString::from("open-notification"));
         }
         ProviderOperation::Desktop(DesktopAction::ToggleVpn) => {
             arguments.push(OsString::from("toggle-vpn"));

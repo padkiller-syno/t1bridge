@@ -588,6 +588,10 @@ pub enum StockAction {
     OpenPage(Page),
     /// Back to the main page (close key of the volume, lights and system pages).
     ClosePage,
+    /// The banner: opens the application that sent the notification.
+    NotificationOpen,
+    /// The banner's cross: hides it.
+    NotificationDismiss,
     /// Absolute levels in percent, from a slider position.
     SetVolume(u8),
     SetDisplayBrightness(u8),
@@ -774,6 +778,10 @@ const MAIN_PAGE: [Slot; 6] = [
     slot(Item::MediaNext, 1_050, 152, 3),
 ];
 /// Forecast plate: the span of the three media keys.
+/// Notification banner: from the media keys to the right edge, cross at its end.
+const BANNER_X: u32 = 730;
+const BANNER_WIDTH: u32 = NATIVE_WIDTH - BANNER_X;
+const BANNER_CROSS: u32 = 110;
 const FORECAST_X: u32 = 730;
 const FORECAST_WIDTH: u32 = 1_202 - FORECAST_X;
 /// System meter start; folded, it runs up to the compact volume key.
@@ -989,6 +997,8 @@ pub struct StockBar {
     call_active: bool,
     /// A timer runs or rings: its chip shows on the main page.
     timer_on: bool,
+    /// A notification banner covers the right of the main page.
+    banner: bool,
     /// Plexamp is the player: the main-page meter (showing the track) opens its page.
     plexamp: bool,
     /// A player plays and `t1-plexamp state` describes it: the main-page meter shows
@@ -1025,6 +1035,7 @@ impl StockBar {
                 page: Page::Main,
                 call_active: false,
                 timer_on: false,
+                banner: false,
                 plexamp: false,
                 reading: false,
                 forecast: false,
@@ -1093,6 +1104,12 @@ impl StockBar {
     #[must_use]
     pub const fn with_timer(self, on: bool) -> Self {
         Self { timer_on: on, ..self }
+    }
+
+    /// Same bar knowing whether a notification banner shows (main page only).
+    #[must_use]
+    pub const fn with_banner(self, on: bool) -> Self {
+        Self { banner: on, ..self }
     }
 
     /// Same bar knowing whether a call is in progress.
@@ -1284,6 +1301,13 @@ impl StockBar {
             return (0..self.app_count)
                 .find(|index| contains(self.app_slot(*index), x, y))
                 .map(StockAction::LaunchApp);
+        }
+        if self.banner_shown() && x >= self.scaled_x(BANNER_X) {
+            return Some(if x >= self.scaled_x(BANNER_X + BANNER_WIDTH - BANNER_CROSS) {
+                StockAction::NotificationDismiss
+            } else {
+                StockAction::NotificationOpen
+            });
         }
         if self.page == Page::Clipboard && x >= self.scaled_x(CLIP_STRIP_X) {
             return self.clip_entry_at(x).map(StockAction::CopyClipboard);
@@ -1522,6 +1546,9 @@ impl StockBar {
         }
         if self.page() == Page::Clipboard {
             self.draw_clipboard_strip(frame, pressed, system)?;
+        }
+        if self.banner_shown() {
+            self.draw_banner(frame, pressed, system)?;
         }
         Ok(())
     }
@@ -2519,6 +2546,38 @@ impl StockBar {
         Ok(())
     }
 
+    fn banner_shown(self) -> bool {
+        self.banner && self.page == Page::Main && !self.apps_open()
+    }
+
+    /// The notification banner: a plate over the media keys, the meter and the
+    /// volume, its line at the left and a cross at the right.
+    fn draw_banner(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        pressed: Option<StockAction>,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let plate = Rectangle {
+            x: self.scaled_x(BANNER_X),
+            y: 0,
+            width: self.scaled_x(BANNER_WIDTH),
+            height: self.height,
+        };
+        self.draw_plate(frame, plate, CAPSULE_RADIUS, StockAction::NotificationOpen, pressed)?;
+        let cross_width = self.scaled_x(BANNER_CROSS);
+        let text = Rectangle {
+            x: plate.x + self.scaled_x(24),
+            width: plate.width.saturating_sub(cross_width + self.scaled_x(48)),
+            ..plate
+        };
+        stock_art::draw_text(frame, text, system.banner.as_deref().unwrap_or(""), LABEL, Align::Left)?;
+        let cross = Rectangle { x: plate.x + plate.width - cross_width, width: cross_width, ..plate };
+        self.draw_separator(frame, cross)?;
+        stock_art::draw_symbol(frame, cross, Symbol::Close, LABEL)?;
+        Ok(())
+    }
+
     /// Network throughput wave: received bars (green) with the sent ones
     /// (orange) beside them, square-root scaled against the busiest second of
     /// the window (at least 100 ko/s, so idle noise stays low).
@@ -3493,6 +3552,28 @@ mod tests {
     }
 
     #[test]
+    fn the_banner_covers_the_right_of_the_main_page_only() {
+        let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap();
+        let plain = bar.with_page(Page::Main);
+        let banner = plain.with_banner(true);
+        // left of the banner nothing changes, Esc and the keys stay reachable
+        assert_eq!(banner.action_at(at(10), false), plain.action_at(at(10), false));
+        assert_eq!(banner.action_at(at(300), false), plain.action_at(at(300), false));
+        // the media keys, meter and volume are covered by the banner text
+        for x in [760, 1_100, 1_500, 1_900] {
+            assert_eq!(banner.action_at(at(x), false), Some(StockAction::NotificationOpen));
+        }
+        // the cross at its right end dismisses
+        assert_eq!(banner.action_at(at(2_120), false), Some(StockAction::NotificationDismiss));
+        // other pages, the launcher and the function row ignore the flag
+        assert_ne!(
+            banner.with_page(Page::System).action_at(at(1_500), false),
+            Some(StockAction::NotificationOpen)
+        );
+        assert_ne!(banner.action_at(at(1_500), true), Some(StockAction::NotificationOpen));
+    }
+
+    #[test]
     fn secondary_pages_close_and_sliders_span_their_track() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all());
         for page in [Page::Volume, Page::Lights, Page::System] {
@@ -3713,6 +3794,7 @@ mod tests {
         let timer_idle = StockLevels { timer_minutes: 25, ..levels };
         for (name, page, open, levels) in [
             ("main-minuteur", Page::Main, 0, timer_running),
+            ("main-notification", Page::Main, 0, timer_idle),
             ("outils", Page::Tools, 0, timer_idle),
             ("outils-enregistrement", Page::Tools, 0, StockLevels { recording_seconds: Some(135), ..timer_idle }),
             
@@ -3738,8 +3820,12 @@ mod tests {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
+            let mut system = system.clone();
+            system.banner = (name == "main-notification")
+                .then(|| "Calendrier · Réunion d'équipe — Dans 5 minutes, salle Alpha".to_owned());
             bar.with_page(page)
                 .with_timer(name == "main-minuteur")
+                .with_banner(name == "main-notification")
                 .with_plexamp(name.starts_with("plexamp"))
                 .with_reading(name.starts_with("plexamp"))
                 .with_audio_open(open)

@@ -81,6 +81,9 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wifi, IP and VPN are re-read this often while a system page is open.
 const NET_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// The notification file is read twice a second; a banner stays up for six seconds.
+const NOTIFICATION_POLL: Duration = Duration::from_millis(500);
+const NOTIFICATION_SHOWN: Duration = Duration::from_secs(6);
 /// A VPN switch takes a moment: the next read waits for it.
 const VPN_SWITCH_SETTLE: Duration = Duration::from_secs(3);
 /// The launcher page goes back to the main page when no application was picked.
@@ -468,6 +471,12 @@ struct RendererSession {
     player_poll_at: Option<Duration>,
     /// Next `net-state` read while a system page is open.
     net_poll_at: Option<Duration>,
+    /// Latest notification read, the sequence number already shown (or skipped at
+    /// start-up) and when its banner ends.
+    notification: Option<crate::notification::Notification>,
+    notification_seen: Option<u64>,
+    notification_until: Option<Duration>,
+    notification_poll_at: Option<Duration>,
     player_received_at: Duration,
     call_shown_seconds: u32,
     /// Main-page volume: animation start value, target and start time, last touch.
@@ -570,6 +579,10 @@ impl RendererSession {
             clipboard_copied_at: None,
             player_poll_at: None,
             net_poll_at: None,
+            notification: None,
+            notification_seen: None,
+            notification_until: None,
+            notification_poll_at: None,
             player_received_at: Duration::ZERO,
             call_shown_seconds: 0,
             audio_from: 0,
@@ -1082,6 +1095,15 @@ impl RendererSession {
                 dispatch_desktop(provider, DesktopAction::Screenshot);
                 Ok(())
             }
+            StockAction::NotificationOpen => {
+                dispatch_desktop(provider, DesktopAction::OpenNotification);
+                self.hide_notification();
+                Ok(())
+            }
+            StockAction::NotificationDismiss => {
+                self.hide_notification();
+                Ok(())
+            }
             StockAction::ToggleRecording => {
                 dispatch_desktop(provider, DesktopAction::ToggleRecording);
                 Ok(())
@@ -1431,6 +1453,7 @@ impl RendererSession {
         self.advance_clipboard(provider);
         self.advance_player(now, provider);
         self.advance_net(now, provider);
+        self.advance_notification(now);
         self.advance_system(now);
         self.advance_weather_animation(now);
         if !self.display_off && self.input.take_long_press(now) {
@@ -1966,6 +1989,43 @@ impl RendererSession {
         }
     }
 
+    /// Shows a notification the watcher wrote as a banner on the main page: the file
+    /// present at start-up is skipped, a later one wakes the bar for a few seconds.
+    fn advance_notification(&mut self, now: Duration) {
+        if self.notification_poll_at.is_none_or(|at| now >= at) {
+            self.notification_poll_at = Some(now + NOTIFICATION_POLL);
+            let latest = std::env::var_os("XDG_RUNTIME_DIR")
+                .and_then(|dir| crate::notification::Notification::read(std::path::Path::new(&dir)));
+            match (self.notification_seen, latest) {
+                (None, latest) => self.notification_seen = Some(latest.map_or(0, |note| note.seq)),
+                (Some(seen), Some(note)) if note.seq > seen => {
+                    self.notification_seen = Some(note.seq);
+                    self.system.banner = Some(note.banner_text());
+                    self.notification = Some(note);
+                    self.notification_until = Some(now + NOTIFICATION_SHOWN);
+                    self.touched_at = Some(now);
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+        if self.notification_until.is_some_and(|until| now >= until) {
+            self.hide_notification();
+        }
+        let stock = self.stock.with_banner(self.notification_until.is_some());
+        if stock != self.stock && self.input.is_idle() {
+            self.stock = stock;
+            self.input.set_stock(stock);
+            self.dirty = true;
+        }
+    }
+
+    fn hide_notification(&mut self) {
+        self.notification_until = None;
+        self.system.banner = None;
+        self.dirty = true;
+    }
+
     fn call_seconds(&self, now: Duration) -> u32 {
         self.call_started_at.map_or(0, |start| {
             u32::try_from(now.saturating_sub(start).as_secs()).unwrap_or(u32::MAX)
@@ -2136,6 +2196,7 @@ impl RendererSession {
         .with_page(self.stock.page())
         .with_call(self.levels.call.is_some())
         .with_timer(self.timer_ends_at.is_some() || self.timer_ring_until.is_some())
+        .with_banner(self.notification_until.is_some())
         .with_audio_open(self.stock.audio_open())
         // kept across a rebuild (a player appearing): no media keys flash meanwhile
         .with_reading(self.stock.reading())
@@ -3007,6 +3068,8 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::PlayerJump(_)
         | StockAction::TimerToggle
         | StockAction::Screenshot
+        | StockAction::NotificationOpen
+        | StockAction::NotificationDismiss
         | StockAction::ToggleVpn
         | StockAction::ToggleRecording
         | StockAction::SetTimerMinutes(_)
