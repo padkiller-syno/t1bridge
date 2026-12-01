@@ -592,11 +592,10 @@ pub enum StockAction {
     ToggleFullCharge,
     SetTheme(ColorTheme),
     /// Makes this clipboard history entry (0 = newest) the clipboard content again.
-    /// The index is the slot on the page; the renderer adds the page shown.
     CopyClipboard(u8),
-    /// Finger swept across the clipboard page: +1 shows the four older
-    /// entries, -1 the four newer ones.
-    ClipboardPage(i8),
+    /// The clipboard history follows the finger: scroll of the strip, in native
+    /// pixels from the newest entry (clamped by the renderer).
+    ClipboardScroll(u16),
     /// Unfolds the compact volume key of the main page (mute, slider, output).
     ExpandAudio,
     /// Unfolds (or folds back) the power profiles from the battery of the system page.
@@ -649,8 +648,6 @@ enum Item {
     Close,
     /// Main bar key opening the clipboard history.
     ClipboardKey,
-    /// Clipboard history entry (0 = newest).
-    ClipEntry(u8),
     /// One key for both lights: a tap opens the lights page, a drag on the
     /// left (display) or right (keyboard) half sets that level.
     Lights,
@@ -770,17 +767,21 @@ const LOVED: Rgb = Rgb {
     blue: 88,
 };
 
-/// Entries shown at once on the clipboard page.
-pub const CLIPBOARD_SLOTS: usize = 4;
+/// Clipboard history: a strip of entries side by side from `CLIP_STRIP_X`
+/// to the right end, scrolled by the finger; a touch copies one back.
+const CLIPBOARD_PAGE: [Slot; 1] = [slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0)];
+const CLIP_STRIP_X: u32 = 278;
+const CLIP_ENTRY_WIDTH: u32 = 461;
+const CLIP_ENTRY_PITCH: u32 = 477;
 
-/// Clipboard history: four entries (a sweep shows the older ones); a touch copies one back.
-const CLIPBOARD_PAGE: [Slot; 5] = [
-    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
-    slot(Item::ClipEntry(0), 278, 461, 1),
-    slot(Item::ClipEntry(1), 755, 461, 2),
-    slot(Item::ClipEntry(2), 1_232, 461, 3),
-    slot(Item::ClipEntry(3), 1_709, 461, 4),
-];
+/// Furthest scroll of the clipboard strip (native pixels) for `count` entries:
+/// the oldest entry then ends at the right edge.
+#[must_use]
+pub fn clipboard_max_scroll(count: usize) -> u16 {
+    let count = u32::try_from(count).unwrap_or(u32::MAX).max(1);
+    let total = count.saturating_mul(CLIP_ENTRY_PITCH) - (CLIP_ENTRY_PITCH - CLIP_ENTRY_WIDTH);
+    u16::try_from(total.saturating_sub(AUDIO_RIGHT - CLIP_STRIP_X)).unwrap_or(u16::MAX)
+}
 
 /// Plexamp: close | cover and title | waveform | heart | previous, play, next | options.
 const PLAYER_PAGE: [Slot; 8] = [
@@ -938,6 +939,8 @@ pub struct StockBar {
     /// Unfolding of the main-page volume, or of the system-page power profiles
     /// (0 = compact key, `AUDIO_OPEN` = unfolded).
     audio_open: u16,
+    /// Scroll of the clipboard strip in native pixels (0 = newest entry first).
+    clip_scroll: u16,
 }
 
 impl StockBar {
@@ -964,6 +967,7 @@ impl StockBar {
                 forecast: false,
                 agenda: false,
                 audio_open: 0,
+                clip_scroll: 0,
             })
         }
     }
@@ -991,6 +995,30 @@ impl StockBar {
             page => page,
         };
         Self { page, ..self }
+    }
+
+    /// Same bar with the clipboard strip scrolled by `scroll` native pixels.
+    #[must_use]
+    pub const fn with_clip_scroll(self, scroll: u16) -> Self {
+        Self {
+            clip_scroll: scroll,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn clip_scroll(self) -> u16 {
+        self.clip_scroll
+    }
+
+    /// Clipboard entry under `x` (display pixels), gaps excluded.
+    fn clip_entry_at(self, x: u32) -> Option<u8> {
+        let start = self.scaled_x(CLIP_STRIP_X);
+        let position = x.checked_sub(start)? + self.scaled_x(u32::from(self.clip_scroll));
+        let pitch = self.scaled_x(CLIP_ENTRY_PITCH).max(1);
+        (position % pitch < self.scaled_x(CLIP_ENTRY_WIDTH))
+            .then(|| u8::try_from(position / pitch).ok())
+            .flatten()
     }
 
     #[must_use]
@@ -1188,6 +1216,9 @@ impl StockBar {
                 .find(|index| contains(self.app_slot(*index), x, y))
                 .map(StockAction::LaunchApp);
         }
+        if self.page == Page::Clipboard && x >= self.scaled_x(CLIP_STRIP_X) {
+            return self.clip_entry_at(x).map(StockAction::CopyClipboard);
+        }
         let item = self
             .page_items()
             .into_iter()
@@ -1259,7 +1290,6 @@ impl StockBar {
             Item::SystemMeter if self.agenda && !self.reading => StockAction::OpenCalendar,
             Item::SystemMeter => StockAction::OpenPage(Page::System),
             Item::ClipboardKey => StockAction::OpenPage(Page::Clipboard),
-            Item::ClipEntry(index) => StockAction::CopyClipboard(index),
             Item::Mute => StockAction::ToggleMute,
             Item::VolumePill | Item::AudioMore => StockAction::OpenPage(Page::Volume),
             Item::AudioKey => StockAction::ExpandAudio,
@@ -1409,41 +1439,104 @@ impl StockBar {
             start = end;
         }
         if self.page() == Page::Clipboard {
-            self.draw_clipboard_pages(frame, system);
+            self.draw_clipboard_strip(frame, pressed, system)?;
         }
         Ok(())
     }
 
-    /// One dash per page of four entries under the history, the page shown
-    /// lit; nothing while everything fits on one page.
-    fn draw_clipboard_pages(self, frame: &mut Xrgb8888Frame<'_>, system: &SystemInfo) {
-        let pages = system.clipboard.len().div_ceil(CLIPBOARD_SLOTS);
-        if pages < 2 {
-            return;
-        }
-        let items = self.page_items();
-        let entries: Vec<Rectangle> = items
-            .iter()
-            .filter(|item| matches!(item.item, Item::ClipEntry(_)))
-            .map(|item| item.bounds)
-            .collect();
-        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-            return;
+    /// The clipboard strip: drawn whole entries in a wider scratch frame (the
+    /// drawing helpers do not clip), then its visible window copied in, and a
+    /// scroll bar under it when the history is longer than the bar.
+    fn draw_clipboard_strip(
+        self,
+        frame: &mut Xrgb8888Frame<'_>,
+        pressed: Option<StockAction>,
+        system: &SystemInfo,
+    ) -> Result<(), StockSliceError> {
+        let area = Rectangle {
+            x: self.scaled_x(CLIP_STRIP_X),
+            y: self.scaled_y(PLATE_Y),
+            width: self.width.saturating_sub(self.scaled_x(CLIP_STRIP_X)).max(1),
+            height: self.scaled_y(PLATE_HEIGHT).max(1),
         };
-        let shown = system.clipboard_offset / CLIPBOARD_SLOTS;
-        let dash = self.scaled_x(28);
-        let gap = self.scaled_x(10);
-        let height = self.scaled_y(3).max(2);
-        let count = u32::try_from(pages).unwrap_or(1);
-        let total = dash * count + gap * (count - 1);
-        let span_start = first.x;
-        let span = last.x + last.width - first.x;
-        let x0 = span_start + span.saturating_sub(total) / 2;
-        let y = (first.y + first.height).saturating_sub(self.scaled_y(6) + height);
-        for page in 0..count {
-            let alpha = if usize::try_from(page).is_ok_and(|page| page == shown) { 230 } else { 70 };
-            speck(frame, x0 + page * (dash + gap), y, (dash, height), LABEL, alpha);
+        let pitch = self.scaled_x(CLIP_ENTRY_PITCH).max(1);
+        let entry_width = self.scaled_x(CLIP_ENTRY_WIDTH).max(1);
+        let scroll = self.scaled_x(u32::from(self.clip_scroll));
+        // the scratch frame starts one pitch left of the window and ends one right
+        let scratch_width = area.width + 2 * pitch;
+        let mut pixels = vec![0_u8; usize::try_from(scratch_width * area.height * 4).unwrap_or(0)];
+        let mut scratch = Xrgb8888Frame::new(scratch_width, area.height, scratch_width * 4, &mut pixels)?;
+        scratch.clear(BACKGROUND);
+        let count = system.clipboard.len().max(1);
+        let first = scroll / pitch;
+        let inset = self.scaled_y(PRESSED_INSET);
+        let padding = self.scaled_x(14);
+        for index in first..=(scroll + area.width) / pitch {
+            let Ok(position) = usize::try_from(index) else { break };
+            if position >= count {
+                break;
+            }
+            let left = pitch + index * pitch - scroll;
+            let bounds = Rectangle {
+                x: left,
+                y: 0,
+                width: entry_width,
+                height: area.height,
+            };
+            stock_art::draw_gradient_plate(
+                &mut scratch,
+                bounds,
+                self.scaled_y(CAPSULE_RADIUS).max(1),
+                PLATE_TOP,
+                PLATE_BOTTOM,
+            )?;
+            if u8::try_from(index).is_ok_and(|index| pressed == Some(StockAction::CopyClipboard(index))) {
+                stock_art::draw_gradient_plate(
+                    &mut scratch,
+                    Rectangle {
+                        x: left + inset,
+                        y: inset,
+                        width: entry_width.saturating_sub(2 * inset).max(1),
+                        height: area.height.saturating_sub(2 * inset).max(1),
+                    },
+                    self.scaled_y(CAPSULE_RADIUS - PRESSED_INSET).max(1),
+                    PRESSED_TOP,
+                    PRESSED_BOTTOM,
+                )?;
+            }
+            let text = system
+                .clipboard
+                .get(position)
+                .map_or("Historique vide", String::as_str);
+            let text_bounds = Rectangle {
+                x: left + padding,
+                width: entry_width.saturating_sub(2 * padding).max(1),
+                ..bounds
+            };
+            stock_art::draw_text(&mut scratch, text_bounds, text, LABEL, Align::Center)?;
         }
+        // XRGB (B, G, R, X) of the window to opaque RGBA
+        let row_bytes = usize::try_from(scratch_width * 4).unwrap_or(0);
+        let skip = usize::try_from(pitch * 4).unwrap_or(0);
+        let window = usize::try_from(area.width * 4).unwrap_or(0);
+        let mut rgba = Vec::with_capacity(window * usize::try_from(area.height).unwrap_or(0));
+        for row in scratch.as_bytes().chunks_exact(row_bytes) {
+            for pixel in row[skip..skip + window].chunks_exact(4) {
+                rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+        frame.blend_rgba(area, &rgba)?;
+        let max_scroll = u32::from(clipboard_max_scroll(system.clipboard.len()));
+        if max_scroll > 0 {
+            let total = area.width + self.scaled_x(max_scroll);
+            let thumb = (area.width * area.width / total).max(self.scaled_x(40));
+            let travel = area.width.saturating_sub(thumb);
+            let offset = travel * u32::from(self.clip_scroll).min(max_scroll) / max_scroll;
+            let height = self.scaled_y(3).max(2);
+            let y = (area.y + area.height).saturating_sub(self.scaled_y(4) + height);
+            speck(frame, area.x + offset, y, (thumb, height), LABEL, 150);
+        }
+        Ok(())
     }
 
     /// Pressed (or playing) shading of a key.
@@ -1514,16 +1607,6 @@ impl StockBar {
         match item.item {
             Item::Apps => stock_art::draw_symbol(frame, bounds, Symbol::Apps, LABEL)?,
             Item::ClipboardKey => stock_art::draw_symbol(frame, bounds, Symbol::Clipboard, LABEL)?,
-            Item::ClipEntry(index) => {
-                let text = match system.clipboard.get(system.clipboard_offset + usize::from(index)) {
-                    Some(entry) => entry.as_str(),
-                    None if index == 0 => "Historique vide",
-                    None => "",
-                };
-                if !text.is_empty() {
-                    stock_art::draw_text(frame, bounds, text, LABEL, Align::Center)?;
-                }
-            }
             Item::Close => stock_art::draw_symbol(frame, bounds, Symbol::Close, LABEL)?,
             Item::Lights => {
                 // display and keyboard side by side, each with its gauge, one tap target
@@ -2658,7 +2741,7 @@ impl StockBar {
             | Item::Effects
             | Item::CallMic => self.capabilities.contains(StockCapabilities::AUDIO),
             Item::Apps => self.app_count > 0,
-            Item::ClipboardKey | Item::ClipEntry(_) => true,
+            Item::ClipboardKey => true,
             Item::Close
             | Item::SystemMeter
             | Item::Forecast
@@ -3018,46 +3101,44 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_page_entries_copy_their_line_back() {
+    fn clipboard_strip_entries_copy_their_line_back_wherever_it_is_scrolled() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Clipboard);
         let items = bar.page_items();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 1);
         assert_eq!(bar.action_at(at(items[0].bounds.x + 10), false), Some(StockAction::ClosePage));
-        for (index, item) in items[1..].iter().enumerate() {
-            let index = u8::try_from(index).unwrap();
-            assert_eq!(item.item, Item::ClipEntry(index));
-            assert_eq!(
-                bar.action_at(at(item.bounds.x + item.bounds.width / 2), false),
-                Some(StockAction::CopyClipboard(index))
-            );
+        for index in 0..4_u8 {
+            let x = CLIP_STRIP_X + u32::from(index) * CLIP_ENTRY_PITCH + CLIP_ENTRY_WIDTH / 2;
+            assert_eq!(bar.action_at(at(x), false), Some(StockAction::CopyClipboard(index)));
         }
+        // the gap between two entries copies nothing
+        assert_eq!(bar.action_at(at(CLIP_STRIP_X + CLIP_ENTRY_WIDTH + 5), false), None);
+        // scrolled by one and a half entries: the left edge shows entry 1's right half
+        let scrolled = bar.with_clip_scroll(u16::try_from(CLIP_ENTRY_PITCH * 3 / 2).unwrap());
+        assert_eq!(scrolled.action_at(at(CLIP_STRIP_X + 10), false), Some(StockAction::CopyClipboard(1)));
+        assert_eq!(scrolled.action_at(at(2_160), false), Some(StockAction::CopyClipboard(5)));
+        // the oldest of twenty entries ends at the right edge at full scroll
+        let full = bar.with_clip_scroll(clipboard_max_scroll(20));
+        assert_eq!(full.action_at(at(2_160), false), Some(StockAction::CopyClipboard(19)));
+        assert_eq!(clipboard_max_scroll(4), 0);
     }
 
     #[test]
-    fn the_clipboard_page_shows_the_entries_of_its_offset_and_page_dashes() {
+    fn the_clipboard_strip_moves_with_its_scroll() {
         let bar = StockBar::new(NATIVE_WIDTH, NATIVE_HEIGHT, all()).unwrap().with_page(Page::Clipboard);
         let mut system = SystemInfo::default();
         system.clipboard = (0..9).map(|index| format!("entrée {index}")).collect();
-        let draw = |system: &SystemInfo| {
+        let draw = |bar: StockBar, system: &SystemInfo| {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
                 Xrgb8888Frame::new(NATIVE_WIDTH, NATIVE_HEIGHT, NATIVE_WIDTH * 4, &mut pixels).unwrap();
             bar.render_page(&mut frame, false, StockLevels::default(), None, &[], system).unwrap();
             pixels
         };
-        let newest = draw(&system);
-        system.clipboard_offset = 4;
-        let older = draw(&system);
-        system.clipboard_offset = 8;
-        let oldest = draw(&system);
-        assert_ne!(newest, older);
-        assert_ne!(older, oldest);
-        // the page dashes: four entries fit on one page, five do not
-        let mut four = SystemInfo::default();
-        four.clipboard = (0..4).map(|index| format!("entrée {index}")).collect();
-        let mut five = four.clone();
-        five.clipboard.push("entrée 4".to_owned());
-        assert_ne!(draw(&four), draw(&five));
+        let newest = draw(bar, &system);
+        assert_ne!(newest, draw(bar.with_clip_scroll(37), &system));
+        // fully scrolled and empty histories draw without error
+        let _ = draw(bar.with_clip_scroll(clipboard_max_scroll(9)), &system);
+        let _ = draw(bar, &SystemInfo::default());
     }
 
     #[test]
@@ -3321,6 +3402,9 @@ mod tests {
             "ssh benoit@192.168.0.223 journalctl -k -b".to_owned(),
             "Bonjour, les fichiers sont dans le dossier partagé ⏎ Bonne journée".to_owned(),
             "https://github.com/t2linux/linux-t2-patches".to_owned(),
+            "cargo test -p t1-touchbar".to_owned(),
+            "Réunion jeudi 14 h, salle 2".to_owned(),
+            "/etc/pipewire/pipewire.conf.d/51-t2-dsp.conf".to_owned(),
         ];
         // Plexamp: a real `t1-plexamp state` answer when given, else a made-up one
         let state = std::env::var("T1_PREVIEW_PLAYER")
@@ -3359,6 +3443,7 @@ mod tests {
             ("system-modes", Page::System, AUDIO_OPEN, levels),
             ("call", Page::Call, 0, levels),
             ("historique", Page::Clipboard, 0, levels),
+            ("historique-defile", Page::Clipboard, 0, levels),
             ("plexamp-accueil", Page::Main, 0, headset),
             ("plexamp", Page::Player, 0, headset),
             ("plexamp-options", Page::PlayerMenu, 0, headset),
@@ -3371,6 +3456,7 @@ mod tests {
                 .with_plexamp(name.starts_with("plexamp"))
                 .with_reading(name.starts_with("plexamp"))
                 .with_audio_open(open)
+                .with_clip_scroll(if name == "historique-defile" { 700 } else { 0 })
                 .render_page(&mut frame, false, levels, None, &[], &system)
                 .unwrap();
             let mut ppm = format!("P6 {NATIVE_WIDTH} {NATIVE_HEIGHT} 255\n").into_bytes();
