@@ -1618,9 +1618,12 @@ impl RendererSession {
     }
 
     /// Eases the main-page volume toward its target (layout changes wait for the
-    /// finger to lift), and folds it back once left untouched.
+    /// finger to lift), and folds it back once left untouched. The battery of
+    /// the system page stays unfolded: its profiles and « 100 % » are settings,
+    /// read before being touched (folded after 4 s, they vanished under the
+    /// finger, 01/12/2026); leaving the page or touching the battery folds it.
     fn advance_audio(&mut self, now: Duration) {
-        if self.audio_target == AUDIO_OPEN {
+        if self.audio_target == AUDIO_OPEN && self.stock.page() != Page::System {
             if !self.input.is_idle() {
                 self.audio_touched_at = now;
             } else if now.saturating_sub(self.audio_touched_at) >= AUDIO_OPEN_TIMEOUT {
@@ -2846,6 +2849,28 @@ mod tests {
 
     fn dimensions() -> DisplayDimensions {
         DisplayDimensions::new(130, 20).expect("valid synthetic dimensions")
+    }
+
+    #[test]
+    fn the_unfolded_battery_of_the_system_page_never_folds_on_its_own() {
+        let mut session = session();
+        session.set_page(Page::System);
+        session.animate_audio(AUDIO_OPEN);
+        session.advance_audio(Duration::from_secs(1));
+        assert_eq!(session.stock.audio_open(), AUDIO_OPEN);
+        session.advance_audio(Duration::from_secs(30));
+        assert_eq!(session.stock.audio_open(), AUDIO_OPEN);
+
+        // the main-page volume still folds back after AUDIO_OPEN_TIMEOUT
+        session.set_page(Page::Main);
+        session.now = Duration::from_secs(40);
+        session.animate_audio(AUDIO_OPEN);
+        session.advance_audio(Duration::from_secs(41));
+        assert_eq!(session.stock.audio_open(), AUDIO_OPEN);
+        session.now = Duration::from_secs(46);
+        session.advance_audio(Duration::from_secs(46));
+        session.advance_audio(Duration::from_secs(47));
+        assert_eq!(session.stock.audio_open(), 0);
     }
 
     fn session() -> RendererSession {
