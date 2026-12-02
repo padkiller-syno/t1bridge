@@ -74,7 +74,9 @@ const ENROLLMENT_PROGRESS_DURATION: Duration = Duration::from_millis(220);
 /// Minutes of a timer started with a tap.
 const TIMER_DEFAULT_MINUTES: u8 = 25;
 /// How long a finished timer blinks.
-const TIMER_RING: Duration = Duration::from_secs(20);
+const TIMER_RING: Duration = Duration::from_secs(45);
+/// The alarm flips red/white this often.
+const TIMER_ALARM_STEP_MS: u128 = 250;
 const TOOLS_PAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 /// The system monitor stays longer: it is read, not operated.
@@ -1972,6 +1974,18 @@ impl RendererSession {
             self.timer_ring_until = None;
             self.dirty = true;
         }
+        let alarm = if self.timer_ring_until.is_some() {
+            if (now.as_millis() / TIMER_ALARM_STEP_MS) % 2 == 0 { 1 } else { 2 }
+        } else {
+            0
+        };
+        if alarm != self.system.timer_alarm {
+            self.system.timer_alarm = alarm;
+            if alarm != 0 {
+                self.touched_at = Some(now);
+            }
+            self.dirty = true;
+        }
         let shown = if self.timer_ring_until.is_some() {
             Some(now.as_secs() as u32 % 2)
         } else {
@@ -1982,9 +1996,11 @@ impl RendererSession {
             self.dirty = true;
         }
         let stock = self.stock.with_timer(self.timer_ends_at.is_some() || self.timer_ring_until.is_some());
+        let stock = stock.with_alarm(self.timer_ring_until.is_some());
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
             self.input.set_stock(stock);
+            self.dirty = true;
         }
     }
 
@@ -2229,6 +2245,7 @@ impl RendererSession {
         .with_call(self.levels.call.is_some())
         .with_timer(self.timer_ends_at.is_some() || self.timer_ring_until.is_some())
         .with_banner(self.notification_until.is_some())
+        .with_alarm(self.timer_ring_until.is_some())
         .with_audio_open(self.stock.audio_open())
         // kept across a rebuild (a player appearing): no media keys flash meanwhile
         .with_reading(self.stock.reading())

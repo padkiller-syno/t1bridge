@@ -1019,6 +1019,8 @@ pub struct StockBar {
     timer_on: bool,
     /// A notification banner covers the right of the main page.
     banner: bool,
+    /// The timer alarm takes the whole bar: any touch stops it.
+    alarm: bool,
     /// Plexamp is the player: the main-page meter (showing the track) opens its page.
     plexamp: bool,
     /// A player plays and `t1-plexamp state` describes it: the main-page meter shows
@@ -1056,6 +1058,7 @@ impl StockBar {
                 call_active: false,
                 timer_on: false,
                 banner: false,
+                alarm: false,
                 plexamp: false,
                 reading: false,
                 forecast: false,
@@ -1124,6 +1127,12 @@ impl StockBar {
     #[must_use]
     pub const fn with_timer(self, on: bool) -> Self {
         Self { timer_on: on, ..self }
+    }
+
+    /// Same bar knowing whether the timer alarm takes the whole bar.
+    #[must_use]
+    pub const fn with_alarm(self, on: bool) -> Self {
+        Self { alarm: on, ..self }
     }
 
     /// Same bar knowing whether a notification banner shows (main page only).
@@ -1308,6 +1317,9 @@ impl StockBar {
         }
         let x = display_coordinate(contact.x());
         let y = display_coordinate(contact.y());
+        if self.alarm {
+            return Some(StockAction::TimerToggle);
+        }
         if fn_held {
             return self.function_hit_test(x, y);
         }
@@ -1590,6 +1602,9 @@ impl StockBar {
         }
         if self.banner_shown() {
             self.draw_banner(frame, pressed, system)?;
+        }
+        if self.alarm {
+            self.draw_alarm(frame, system)?;
         }
         Ok(())
     }
@@ -2627,6 +2642,21 @@ impl StockBar {
         let cross = Rectangle { x: plate.x + plate.width - cross_width, width: cross_width, ..plate };
         self.draw_separator(frame, cross)?;
         stock_art::draw_symbol(frame, cross, Symbol::Close, LABEL)?;
+        Ok(())
+    }
+
+    /// The timer alarm: the whole bar flashes red and white (fast, full width, unlike the
+    /// orange notification banner) with the message centred.
+    fn draw_alarm(self, frame: &mut Xrgb8888Frame<'_>, system: &SystemInfo) -> Result<(), StockSliceError> {
+        let plate = Rectangle { x: 0, y: 0, width: self.width, height: self.height };
+        let red_phase = system.timer_alarm != 2;
+        let (top, bottom, ink) = if red_phase {
+            (rgb(255, 69, 58), rgb(200, 24, 20), rgb(255, 255, 255))
+        } else {
+            (rgb(255, 255, 255), rgb(226, 226, 230), rgb(200, 24, 20))
+        };
+        stock_art::draw_gradient_plate(frame, plate, 0, top, bottom)?;
+        stock_art::draw_text(frame, plate, "MINUTEUR TERMINÉ  —  touchez pour arrêter", ink, Align::Center)?;
         Ok(())
     }
 
