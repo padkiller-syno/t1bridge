@@ -81,9 +81,12 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const SYSTEM_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wifi, IP and VPN are re-read this often while a system page is open.
 const NET_POLL_INTERVAL: Duration = Duration::from_secs(4);
-/// The notification file is read twice a second; a banner stays up for six seconds.
+/// The notification file is read twice a second; a banner stays up for ten seconds, flashing during the first three.
 const NOTIFICATION_POLL: Duration = Duration::from_millis(500);
-const NOTIFICATION_SHOWN: Duration = Duration::from_secs(6);
+const NOTIFICATION_SHOWN: Duration = Duration::from_secs(10);
+/// The banner flashes (bright/dark every 350 ms) this long after it appears, then keeps a steady accent.
+const NOTIFICATION_FLASH: Duration = Duration::from_millis(3_150);
+const NOTIFICATION_FLASH_STEP_MS: u128 = 350;
 /// A VPN switch takes a moment: the next read waits for it.
 const VPN_SWITCH_SETTLE: Duration = Duration::from_secs(3);
 /// The launcher page goes back to the main page when no application was picked.
@@ -2025,6 +2028,21 @@ impl RendererSession {
         if self.notification_until.is_some_and(|until| now >= until) {
             self.hide_notification();
         }
+        let flash = self.notification_until.map_or(0, |until| {
+            let age = now.saturating_sub(until.saturating_sub(NOTIFICATION_SHOWN));
+            if age >= NOTIFICATION_FLASH {
+                0
+            } else if (age.as_millis() / NOTIFICATION_FLASH_STEP_MS) % 2 == 0 {
+                1
+            } else {
+                2
+            }
+        });
+        if flash != self.system.banner_flash {
+            self.system.banner_flash = flash;
+            self.touched_at = Some(now);
+            self.dirty = true;
+        }
         let stock = self.stock.with_banner(self.notification_until.is_some());
         if stock != self.stock && self.input.is_idle() {
             self.stock = stock;
@@ -2036,6 +2054,7 @@ impl RendererSession {
     fn hide_notification(&mut self) {
         self.notification_until = None;
         self.system.banner = None;
+        self.system.banner_flash = 0;
         self.dirty = true;
     }
 

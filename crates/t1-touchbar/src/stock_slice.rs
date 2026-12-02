@@ -2610,7 +2610,13 @@ impl StockBar {
             width: self.scaled_x(BANNER_WIDTH),
             height: self.height,
         };
-        self.draw_plate(frame, plate, CAPSULE_RADIUS, StockAction::NotificationOpen, pressed)?;
+        let (top, bottom) = match (pressed == Some(StockAction::NotificationOpen), system.banner_flash) {
+            (true, _) => (PRESSED_TOP, PRESSED_BOTTOM),
+            (false, 1) => (rgb(255, 149, 0), rgb(232, 104, 0)),
+            (false, 2) => (rgb(215, 58, 20), rgb(160, 30, 10)),
+            (false, _) => (rgb(214, 96, 12), rgb(150, 62, 6)),
+        };
+        stock_art::draw_gradient_plate(frame, plate, self.scaled_y(CAPSULE_RADIUS).max(1), top, bottom)?;
         let cross_width = self.scaled_x(BANNER_CROSS);
         let text = Rectangle {
             x: plate.x + self.scaled_x(24),

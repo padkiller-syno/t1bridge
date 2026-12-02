@@ -74,6 +74,8 @@ pub struct SystemInfo {
     pub shortcuts: Vec<String>,
     /// Text of the notification banner while one shows, filled by the renderer.
     pub banner: Option<String>,
+    /// Alert phase of the banner: 0 = steady accent, 1 = bright flash, 2 = dark flash (first seconds only).
+    pub banner_flash: u8,
     /// The last `HISTORY` throughput readings (received, sent), oldest first.
     pub net_history: VecDeque<(u64, u64)>,
     /// « Title — Artist » of the playing track (MPRIS), filled by the renderer.
