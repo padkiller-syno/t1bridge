@@ -564,6 +564,9 @@ pub enum Page {
     Resources,
     /// Wifi, IP address and VPN switch (a touch on the network key of the system page).
     Network,
+    /// Weather details: condition, wind, rain, feels-like and humidity, next hours
+    /// (a long press on the forecast).
+    Weather,
     /// Shortcuts of the focused application (a horizontal swipe on the main page).
     Shortcuts,
 }
@@ -583,6 +586,8 @@ pub enum StockAction {
     ToggleApps,
     /// Plays the weather animation again (touch on the forecast).
     AnimateWeather,
+    /// Double tap on the forecast: refreshes the weather now (and plays the animation).
+    RefreshWeather,
     /// Opens the calendar application (short touch on the main-page agenda).
     OpenCalendar,
     /// Launches the configured application at this index.
@@ -698,6 +703,16 @@ enum Item {
     SystemMeter,
     /// Weather forecast (+3, +6, +9 h) in place of the media keys while no player is open.
     Forecast,
+    /// Weather page: condition and temperature (with its icon).
+    WeatherNow,
+    /// Weather page: wind speed and direction.
+    WeatherWind,
+    /// Weather page: rain now and the chance of rain within the hour.
+    WeatherRain,
+    /// Weather page: feels-like temperature and humidity.
+    WeatherFeels,
+    /// Weather page: rain today (total and highest chance).
+    WeatherDay,
     Mute,
     VolumePill,
     VolumeSlider,
@@ -962,6 +977,15 @@ const NETWORK_PAGE: [Slot; 4] = [
     slot(Item::NetWifi, 278, 640, 1),
     slot(Item::NetIp, 934, 420, 2),
     slot(Item::NetVpn, 1_370, 800, 3),
+];
+/// Condition, wind, rain now and today, feels-like and humidity.
+const WEATHER_PAGE: [Slot; 6] = [
+    slot(Item::Close, APPS_CLOSE_X, APPS_CLOSE_WIDTH, 0),
+    slot(Item::WeatherNow, 278, 370, 1),
+    slot(Item::WeatherWind, 662, 340, 2),
+    slot(Item::WeatherRain, 1_016, 370, 3),
+    slot(Item::WeatherDay, 1_400, 390, 4),
+    slot(Item::WeatherFeels, 1_804, 366, 5),
 ];
 /// Compact battery reading, at the right end of the system page.
 const BATTERY_X: u32 = 1_940;
@@ -1493,6 +1517,11 @@ impl StockBar {
             | Item::Gpu
             | Item::NetWifi
             | Item::NetIp
+            | Item::WeatherNow
+            | Item::WeatherWind
+            | Item::WeatherRain
+            | Item::WeatherFeels
+            | Item::WeatherDay
             | Item::CallInfo => {
                 return None;
             }
@@ -1863,6 +1892,55 @@ impl StockBar {
             }
             Item::Forecast => {
                 self.draw_forecast(frame, bounds, &system.agenda.forecast, system.agenda.animation_ms)?;
+            }
+            Item::WeatherNow => match system.agenda.weather {
+                Some(weather) => {
+                    let text = format!("{}° · {}", weather.celsius, weather.icon.label());
+                    self.draw_weather_and_label(frame, bounds, weather.icon, &text, None)?;
+                }
+                None => {
+                    stock_art::draw_text(frame, bounds, "Météo –", LABEL, Align::Center)?;
+                }
+            },
+            Item::WeatherWind => {
+                let detail = system.agenda.detail;
+                let text = match (detail.wind_kmh, detail.wind_deg) {
+                    (Some(kmh), Some(deg)) => format!("Vent {kmh} km/h du {}", compass(deg)),
+                    (Some(kmh), None) => format!("Vent {kmh} km/h"),
+                    _ => "Vent –".to_owned(),
+                };
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::WeatherRain => {
+                let detail = system.agenda.detail;
+                let text = match (detail.rain_tenths, detail.rain_pct) {
+                    (Some(tenths), Some(pct)) => {
+                        format!("Pluie {},{} mm · {pct} % dans 1 h", tenths / 10, tenths % 10)
+                    }
+                    (Some(tenths), None) => format!("Pluie {},{} mm", tenths / 10, tenths % 10),
+                    _ => "Pluie –".to_owned(),
+                };
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::WeatherFeels => {
+                let detail = system.agenda.detail;
+                let text = match (detail.feels, detail.humidity) {
+                    (Some(feels), Some(humidity)) => format!("Ressenti {feels}° · humidité {humidity} %"),
+                    (Some(feels), None) => format!("Ressenti {feels}°"),
+                    _ => "Ressenti –".to_owned(),
+                };
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
+            }
+            Item::WeatherDay => {
+                let detail = system.agenda.detail;
+                let text = match (detail.day_rain_tenths, detail.day_rain_pct) {
+                    (Some(tenths), Some(pct)) => {
+                        format!("Pluie aujourd'hui {},{} mm · risque {pct} %", tenths / 10, tenths % 10)
+                    }
+                    (Some(tenths), None) => format!("Pluie aujourd'hui {},{} mm", tenths / 10, tenths % 10),
+                    _ => "Pluie aujourd'hui –".to_owned(),
+                };
+                stock_art::draw_text(frame, bounds, &text, LABEL, Align::Center)?;
             }
             Item::SystemMeter if !system.agenda.is_empty() => {
                 // next appointment and weather instead of the CPU meter, which stays on
@@ -3039,6 +3117,7 @@ impl StockBar {
             Page::Shortcuts => &SHORTCUTS_PAGE,
             Page::Resources => &RESOURCES_PAGE,
             Page::Network => &NETWORK_PAGE,
+            Page::Weather => &WEATHER_PAGE,
         };
         slots
             .iter()
@@ -3110,6 +3189,11 @@ impl StockBar {
             | Item::PlayerQueueKey
             | Item::PlayerRadio
             | Item::QueueEntry(_)
+            | Item::WeatherNow
+            | Item::WeatherWind
+            | Item::WeatherRain
+            | Item::WeatherFeels
+            | Item::WeatherDay
             | Item::Shortcut(_) => true,
         }
     }
@@ -3134,6 +3218,12 @@ impl StockBar {
     fn scaled_y(self, value: u32) -> u32 {
         scale(value, self.height, NATIVE_HEIGHT)
     }
+}
+
+/// French compass point of a wind direction in degrees (315° gives « NO »).
+fn compass(degrees: u16) -> &'static str {
+    const POINTS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+    POINTS[usize::from((degrees % 360 + 22) / 45) % 8]
 }
 
 fn scale(value: u32, extent: u32, native_extent: u32) -> u32 {
@@ -3382,6 +3472,7 @@ mod tests {
             Page::Shortcuts,
             Page::Resources,
             Page::Network,
+            Page::Weather,
         ] {
             let items = bar.with_page(page).page_items();
             assert!(!items.is_empty());
@@ -3921,6 +4012,7 @@ mod tests {
             ("plexamp", Page::Player, 0, headset),
             ("plexamp-options", Page::PlayerMenu, 0, headset),
             ("plexamp-file", Page::PlayerQueue, 0, headset),
+            ("meteo", Page::Weather, 0, levels),
         ] {
             let mut pixels = vec![0_u8; (NATIVE_WIDTH * NATIVE_HEIGHT * 4) as usize];
             let mut frame =
@@ -3930,6 +4022,13 @@ mod tests {
                 system.shortcuts = ["Nouvel onglet", "Fermer l'onglet", "Rouvrir l'onglet", "Recharger", "Précédent"]
                     .map(str::to_owned)
                     .to_vec();
+            }
+            if name == "meteo" {
+                system.agenda = crate::agenda::parse(
+                    "weather_temp 7\nweather_icon showers\nforecast 11h 7 showers\nforecast 15h 8 overcast\n\
+                     forecast 18h 6 clear-night\nweather_feels 5 93\nweather_wind 14 315\nweather_rain 2 40\n\
+                     weather_day 2 9 34 80\n",
+                );
             }
             system.banner = (name == "main-notification")
                 .then(|| "Calendrier · Réunion d'équipe — Dans 5 minutes, salle Alpha".to_owned());

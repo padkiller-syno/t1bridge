@@ -28,6 +28,20 @@ pub enum WeatherIcon {
 }
 
 impl WeatherIcon {
+    /// The condition in words, for the weather page.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clear | Self::ClearNight => "Dégagé",
+            Self::FewClouds | Self::FewCloudsNight => "Éclaircies",
+            Self::Overcast => "Couvert",
+            Self::Fog => "Brouillard",
+            Self::Showers => "Averses",
+            Self::Snow => "Neige",
+            Self::Storm => "Orage",
+        }
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "clear" => Self::Clear,
@@ -60,6 +74,27 @@ pub struct Weather {
     pub icon: WeatherIcon,
 }
 
+/// Weather details for the weather page; each value is `None` when the helper had none.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WeatherDetail {
+    /// Feels-like temperature, °C.
+    pub feels: Option<i16>,
+    /// Relative humidity, %.
+    pub humidity: Option<u8>,
+    /// Wind speed, km/h, and the direction it blows from, degrees.
+    pub wind_kmh: Option<u16>,
+    pub wind_deg: Option<u16>,
+    /// Rain now, tenths of a millimetre, and the chance of rain within the hour, %.
+    pub rain_tenths: Option<u16>,
+    pub rain_pct: Option<u8>,
+    /// Today: lowest and highest temperature, °C.
+    pub day_min: Option<i16>,
+    pub day_max: Option<i16>,
+    /// Today: total rain, tenths of a millimetre, and the highest chance of rain, %.
+    pub day_rain_tenths: Option<u16>,
+    pub day_rain_pct: Option<u8>,
+}
+
 /// One forecast hour: label as written (« 18h »), temperature and condition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Forecast {
@@ -77,6 +112,8 @@ pub struct AgendaInfo {
     pub weather: Option<Weather>,
     /// Forecast in a few hours (`t1-agenda`: +3, +6, +9 h).
     pub forecast: Vec<Forecast>,
+    /// Ressenti, humidité, vent et pluie (page météo).
+    pub detail: WeatherDetail,
     /// Wall clock in whole minutes (Unix), for the relative label.
     pub minute: u64,
     /// Weather animation under way: milliseconds since it started (set by the renderer).
@@ -114,6 +151,7 @@ impl AgendaInfo {
 pub fn parse(text: &str) -> AgendaInfo {
     let (mut start, mut end, mut when, mut title) = (None, None, None, None);
     let (mut celsius, mut icon) = (None, None);
+    let mut detail = WeatherDetail::default();
     let mut forecast = Vec::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once(' ') else { continue };
@@ -125,6 +163,29 @@ pub fn parse(text: &str) -> AgendaInfo {
             "event_title" => title = Some(value.chars().take(TITLE_MAX).collect::<String>()),
             "weather_temp" => celsius = value.parse::<i16>().ok(),
             "weather_icon" => icon = WeatherIcon::from_name(value),
+            "weather_day" => {
+                let parts: Vec<Option<i64>> = value.split_whitespace().map(|part| part.parse().ok()).collect();
+                let at = |index: usize| parts.get(index).copied().flatten();
+                detail.day_min = at(0).and_then(|v| i16::try_from(v).ok());
+                detail.day_max = at(1).and_then(|v| i16::try_from(v).ok());
+                detail.day_rain_tenths = at(2).and_then(|v| u16::try_from(v).ok());
+                detail.day_rain_pct = at(3).and_then(|v| u8::try_from(v).ok());
+            }
+            "weather_feels" => {
+                let (feels, humidity) = pair(value);
+                detail.feels = feels.and_then(|v| i16::try_from(v).ok());
+                detail.humidity = humidity.and_then(|v| u8::try_from(v).ok());
+            }
+            "weather_wind" => {
+                let (kmh, deg) = pair(value);
+                detail.wind_kmh = kmh.and_then(|v| u16::try_from(v).ok());
+                detail.wind_deg = deg.and_then(|v| u16::try_from(v).ok());
+            }
+            "weather_rain" => {
+                let (tenths, pct) = pair(value);
+                detail.rain_tenths = tenths.and_then(|v| u16::try_from(v).ok());
+                detail.rain_pct = pct.and_then(|v| u8::try_from(v).ok());
+            }
             "forecast" if forecast.len() < FORECAST_MAX => {
                 let mut parts = value.split_whitespace();
                 if let (Some(label), Some(Ok(celsius)), Some(Some(icon))) = (
@@ -159,9 +220,16 @@ pub fn parse(text: &str) -> AgendaInfo {
         event,
         weather,
         forecast,
+        detail,
         minute: 0,
         animation_ms: None,
     }
+}
+
+/// Two integers of a helper line (« 14 315 »); `-` or junk gives `None`.
+fn pair(value: &str) -> (Option<i64>, Option<i64>) {
+    let mut parts = value.split_whitespace().map(|part| part.parse::<i64>().ok());
+    (parts.next().flatten(), parts.next().flatten())
 }
 
 /// Reads the helper's file again only when its modification time changes.
@@ -228,6 +296,32 @@ mod tests {
         assert_eq!(info.forecast[1].icon, WeatherIcon::ClearNight);
         assert!(parse("").is_empty());
         assert!(parse("weather_temp 4\nweather_icon unknown\n").weather.is_none());
+    }
+
+    #[test]
+    fn parses_the_weather_details() {
+        let info = parse("weather_temp 7\nweather_icon showers\nweather_feels 5 93\nweather_wind 14 315\nweather_rain 2 40\n");
+        assert_eq!(
+            info.detail,
+            WeatherDetail {
+                feels: Some(5),
+                humidity: Some(93),
+                wind_kmh: Some(14),
+                wind_deg: Some(315),
+                rain_tenths: Some(2),
+                rain_pct: Some(40),
+                ..WeatherDetail::default()
+            }
+        );
+        assert_eq!(info.weather.map(|weather| weather.icon.label()), Some("Averses"));
+        let day = parse("weather_day 2 9 34 80\n").detail;
+        assert_eq!((day.day_min, day.day_max, day.day_rain_tenths, day.day_rain_pct), (Some(2), Some(9), Some(34), Some(80)));
+        // a missing or unreadable value stays unknown, the others are kept
+        let partial = parse("weather_wind - 315\nweather_rain 2 x\n");
+        assert_eq!(partial.detail.wind_kmh, None);
+        assert_eq!(partial.detail.wind_deg, Some(315));
+        assert_eq!(partial.detail.rain_tenths, Some(2));
+        assert_eq!(partial.detail.rain_pct, None);
     }
 
     #[test]

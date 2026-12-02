@@ -966,6 +966,11 @@ impl RendererSession {
                 self.start_weather_animation(self.now);
                 Ok(())
             }
+            StockAction::RefreshWeather => {
+                self.start_weather_animation(self.now);
+                dispatch_desktop(provider, DesktopAction::RefreshWeather);
+                Ok(())
+            }
             StockAction::ToggleApps => {
                 let open = !self.stock.apps_open();
                 if open {
@@ -1466,8 +1471,10 @@ impl RendererSession {
         self.advance_notification(now);
         self.advance_system(now);
         self.advance_weather_animation(now);
-        if !self.display_off && self.input.take_long_press(now) {
-            self.set_page(Page::System);
+        if !self.display_off
+            && let Some(page) = self.input.take_long_press(now)
+        {
+            self.set_page(page);
         }
         if !self.display_off
             && !self.input.wait_for_touch_release
@@ -2122,13 +2129,15 @@ impl RendererSession {
         }
         let before = self.system.clone();
         let main = self.stock.page() == Page::Main;
-        if main {
+        // the weather page shows the agenda's details too
+        if main || self.stock.page() == Page::Weather {
             // a stat every tick, a parse only when `t1-agenda` rewrote its file
             let animation_ms = self.system.agenda.animation_ms;
             self.system.agenda = self.agenda.read();
             self.system.agenda.animation_ms = animation_ms;
-            if self.system.agenda.weather != before.agenda.weather
-                || self.system.agenda.forecast != before.agenda.forecast
+            if main
+                && (self.system.agenda.weather != before.agenda.weather
+                    || self.system.agenda.forecast != before.agenda.forecast)
             {
                 self.start_weather_animation(now);
             }
@@ -2637,6 +2646,8 @@ struct InputInterpreter {
     last_tap: Option<(StockAction, Duration)>,
     /// First tap on the agenda, waiting for the second one ([`DOUBLE_TAP_MAX`]).
     calendar_tap: Option<Duration>,
+    /// First tap on the forecast, waiting for a possible second one.
+    weather_tap: Option<Duration>,
     /// Every gesture and its outcome go to the journal (flag file [`TOUCH_DEBUG_FLAG`]).
     debug: bool,
 }
@@ -2678,6 +2689,7 @@ impl InputInterpreter {
             long_press_at: None,
             last_tap: None,
             calendar_tap: None,
+            weather_tap: None,
             debug: false,
         })
     }
@@ -2753,7 +2765,7 @@ impl InputInterpreter {
         }
         if self.pressed != pressed {
             self.long_press_at = pressed
-                .filter(|action| long_press_opens_system(*action))
+                .filter(|action| long_press_page(*action).is_some())
                 .map(|_| now.saturating_add(LONG_PRESS));
         }
         self.pressed = pressed;
@@ -2920,6 +2932,22 @@ impl InputInterpreter {
                 eprintln!("t1-touch: rejet : {action:?} supprimée (fin d'une répétition)");
                 continue;
             }
+            // The forecast: a single tap plays the animation, a double tap refreshes the weather.
+            let action = if action == StockAction::AnimateWeather {
+                match self.weather_tap.map(|at| now.saturating_sub(at)) {
+                    Some(gap) if gap < DOUBLE_TAP_MIN => continue,
+                    Some(gap) if gap <= DOUBLE_TAP_MAX => {
+                        self.weather_tap = None;
+                        StockAction::RefreshWeather
+                    }
+                    _ => {
+                        self.weather_tap = Some(now);
+                        action
+                    }
+                }
+            } else {
+                action
+            };
             // The agenda opens on a double tap only (a single one does nothing).
             if action == StockAction::OpenCalendar {
                 match self.calendar_tap.map(|at| now.saturating_sub(at)) {
@@ -3017,17 +3045,16 @@ impl InputInterpreter {
         Some(repeat.action)
     }
 
-    /// The finger held on the Plexamp reading or the agenda long enough: the touch is
-    /// cancelled (no tap on release) and the caller opens the system page.
-    fn take_long_press(&mut self, now: Duration) -> bool {
-        if self.long_press_at.is_none_or(|at| now < at)
-            || !self.pressed.is_some_and(long_press_opens_system)
-        {
-            return false;
+    /// The finger held on the Plexamp reading, the agenda or the forecast long enough:
+    /// the touch is cancelled (no tap on release) and the caller opens the page returned.
+    fn take_long_press(&mut self, now: Duration) -> Option<Page> {
+        if self.long_press_at.is_none_or(|at| now < at) {
+            return None;
         }
+        let page = self.pressed.and_then(long_press_page)?;
         self.long_press_at = None;
         self.cancel_touches();
-        true
+        Some(page)
     }
 
     fn cancel_repeat(&mut self) {
@@ -3045,10 +3072,15 @@ impl InputInterpreter {
     }
 }
 
-/// Main-bar items whose long press opens the system page instead of their tap
-/// action: the Plexamp reading (tap = Plexamp) and the agenda (double tap = calendar).
-const fn long_press_opens_system(action: StockAction) -> bool {
-    matches!(action, StockAction::OpenPage(Page::Player) | StockAction::OpenCalendar)
+/// Main-bar items whose long press opens a page instead of their tap action: the
+/// Plexamp reading (tap = Plexamp) and the agenda (double tap = calendar) open the
+/// system page; the forecast (tap = animation) opens the weather details.
+const fn long_press_page(action: StockAction) -> Option<Page> {
+    match action {
+        StockAction::OpenPage(Page::Player) | StockAction::OpenCalendar => Some(Page::System),
+        StockAction::AnimateWeather => Some(Page::Weather),
+        _ => None,
+    }
 }
 
 const fn repeatable(action: StockAction) -> bool {
@@ -3117,6 +3149,7 @@ const fn action_key(action: StockAction) -> Option<KeyCode> {
         | StockAction::MediaNext
         | StockAction::ToggleApps
         | StockAction::AnimateWeather
+        | StockAction::RefreshWeather
         | StockAction::OpenCalendar
         | StockAction::LaunchApp(_)
         | StockAction::OpenPage(_)
@@ -3976,8 +4009,8 @@ mod tests {
         let held = |time| input(time, false, vec![contact(1, 1_925, 30)]);
         interpreter.ingest(&held(1), None).expect("press");
         assert_eq!(interpreter.pressed, Some(StockAction::OpenPage(Page::Player)));
-        assert!(!interpreter.take_long_press(Duration::from_millis(200)));
-        assert!(interpreter.take_long_press(Duration::from_millis(600)));
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(200)), None);
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(600)), Some(Page::System));
         interpreter.set_stock(stock.with_page(Page::System));
         interpreter.ingest(&held(700_000_000), None).expect("still held");
         let release = interpreter.ingest(&input(800_000_000, false, Vec::new()), None).expect("release");
@@ -3990,6 +4023,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_press_on_the_forecast_opens_the_weather_page_without_a_tap() {
+        let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
+        let stock = StockBar::new(2_170, 60, StockCapabilities::default())
+            .unwrap()
+            .with_forecast(true);
+        let mut interpreter = InputInterpreter::new(dimensions, stock).expect("input interpreter");
+        let held = |time| input(time, false, vec![contact(1, 900, 30)]);
+        interpreter.ingest(&held(1), None).expect("press");
+        assert_eq!(interpreter.pressed, Some(StockAction::AnimateWeather));
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(200)), None);
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(600)), Some(Page::Weather));
+    }
+
+    #[test]
     fn a_long_press_on_the_agenda_opens_the_system_page_without_a_tap() {
         let dimensions = DisplayDimensions::new(2_170, 60).expect("native dimensions");
         let stock = StockBar::new(2_170, 60, StockCapabilities::default())
@@ -3999,8 +4046,8 @@ mod tests {
         let held = |time| input(time, false, vec![contact(1, 1_925, 30)]);
         interpreter.ingest(&held(1), None).expect("press");
         assert_eq!(interpreter.pressed, Some(StockAction::OpenCalendar));
-        assert!(!interpreter.take_long_press(Duration::from_millis(200)));
-        assert!(interpreter.take_long_press(Duration::from_millis(600)));
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(200)), None);
+        assert_eq!(interpreter.take_long_press(Duration::from_millis(600)), Some(Page::System));
         interpreter.set_stock(stock.with_page(Page::System));
         interpreter.ingest(&held(700_000_000), None).expect("still held");
         let release = interpreter.ingest(&input(800_000_000, false, Vec::new()), None).expect("release");

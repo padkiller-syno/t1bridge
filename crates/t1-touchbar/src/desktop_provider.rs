@@ -170,6 +170,8 @@ pub enum DesktopAction {
     LaunchApp(u8),
     /// Opens the calendar application (touch on the main-page agenda).
     OpenCalendar,
+    /// Asks the agenda script for fresh weather, bypassing its 30-minute cache.
+    RefreshWeather,
     /// Absolute display brightness and keyboard backlight, in percent (sliders).
     SetDisplayBrightness(u8),
     SetKeyboardBacklight(u8),
@@ -601,6 +603,9 @@ fn action_arguments(operation: ProviderOperation) -> Vec<OsString> {
         }
         ProviderOperation::Desktop(DesktopAction::OpenCalendar) => {
             arguments.push(OsString::from("open-calendar"));
+        }
+        ProviderOperation::Desktop(DesktopAction::RefreshWeather) => {
+            arguments.push(OsString::from("refresh-weather"));
         }
         ProviderOperation::Desktop(DesktopAction::LaunchApp(index)) => {
             arguments.push(OsString::from("launch-app"));
